@@ -1,0 +1,107 @@
+---
+name: archive-name-safe
+description: >-
+  归档文件名编码安全工具（arc）：在「文件名字节编码不可判定、同一包内混合编码」的归档上安全体检、按目标编码解压、打包与批量改名。
+  用于解压后中文文件名乱码、GBK 机器上打开 UTF-8 包名、需要把文件名字节转成 GBK/UTF-8、打包期间避免名字编码丢失、批量修正目录中乱码文件名等场景。
+  触发词：归档、解压乱码、文件名乱码、tar、tgz、tar.gz、GBK 文件名、UTF-8 文件名、DUAL、批量改名、convmv、tarfile 编码、中文文件名。
+---
+
+# 归档文件名编码安全（archive-name-safe）
+
+`tar` 把文件名当**原始字节**存储，不附带任何编码元数据；同一个包内可能同时混有 UTF-8、GBK 和无法判定的字节。`arc` 在不解压的前提下先体检名字分布，再按你指定的目标编码解压/改名，**默认 dry-run，所有有歧义的名字一律原样落盘、绝不猜测**。
+
+## 何时使用
+
+- 在 GBK 机器（`locale=zh_CN`）上解压别人打的 tgz，中文名乱码，且需要磁盘上的文件名**变成 GBK 字节**；
+- 收到来源不明的归档，解压前想知道名字编码分布、有没有 `../` 等不安全路径；
+- 想把一个目录里的文件名批量从 UTF-8 转成 GBK（或反向）；
+- 打包时既要不改字节（零损失），又要能在跨代码页的机器上正确解出。
+
+**不要使用**：归档内名字全部是正常 UTF-8 且在 UTF-8 系统上解压 —— 直接 `tar -xf` 即可。
+
+## 子命令速查
+
+| 命令 | 作用 | 写盘 |
+|---|---|---|
+| `arc inspect <archive> [--json] [--verbose]` | 只读体检：格式、压缩、名字分布（ASCII/UTF-8/GBK/DUAL/UNKNOWN）、不安全路径、建议命令 | 否 |
+| `arc extract <archive> --dest <dir> --name-encoding <utf-8\|gbk> [--from-encoding <utf-8\|gbk>] [--apply]` | 按目标编码解压 | 仅 `--apply` |
+| `arc pack <dir> <archive> [--pax on\|off] [--from-encoding <enc>] [--exclude <pat>]... [--exclude-vcs] [--apply]` | 打包成 gzip tar | 仅 `--apply` |
+| `arc rename <dir> --to-encoding <utf-8\|gbk> [--from-encoding <enc>] [--apply]` | 目录内名字批量转码 | 仅 `--apply` |
+
+- 编码取值只有 `utf-8` / `gbk`（不接受 `ascii`、`gb18030`）。
+- `--json`：stdout 只输出一份 JSON（英文 camelCase key）；人眼信息走 stderr。错误 JSON 为 `{ok:false, error, exitCode, hint, status, code}`。
+- `--verbose`：逐条列出全部成员（`inspect`）或全部决策（`rename`）。
+
+## 推荐工作流
+
+1. `arc inspect 包.tgz` —— 看名字分布与建议命令（有无 DUAL/UNKNOWN/不安全路径）。
+2. `arc extract 包.tgz --dest ./out --name-encoding gbk` —— dry-run，只看计划与回退项。
+3. 确认后加 `--apply`。
+4. 若报告「DUAL 原样落盘」且你确定源就是 UTF-8：加 `--from-encoding utf-8` 再跑一次到**空目录**。
+
+## 退出码
+
+| 码 | 含义 |
+|---|---|
+| 0 | 全部干净（或已按计划执行完，无回退/跳过项） |
+| 1 | 错误：参数错、归档损坏/不存在、**不安全路径**（inspect 与 extract 都算错误，extract 整包不写盘）、写盘失败、Windows 上的写盘类子命令 |
+| 2 | 执行成功，但存在回退/跳过项（DUAL/UNKNOWN 原样、目标已存在跳过、encode 失败回退、冲突/环跳过等），清单可查 |
+
+## 关键概念
+
+- **DUAL 极常见**：UTF-8 中文名有超过一半的字节能同时按 GBK 解出另一个结果（例如 UTF-8「测试文件」按 GBK 读成「娴嬭瘯鏂囦欢」）。`arc` 遇到 DUAL **不猜**，原样落盘并报告；要消解请显式给 `--from-encoding`。
+- **UNKNOWN**：既非合法 UTF-8 也非合法 GBK（通常是多次错误转码的产物），永远原样落盘，任何参数都救不回来。
+- **逐路径组件判定**：`文档/报告.pdf` 的「文档」「报告.pdf」分别判定，一个 DUAL 的父目录不会连累子文件。
+- **PAX**：`inspect` 会报告原始格式；`extract` 主路径只看 name[] 字节，仅在某个组件为 UNKNOWN 时才用 PAX 的 `path` 兜底（`hdrcharset=BINARY` 也能正确还原）。
+
+## 平台限制（重要）
+
+| 子命令 | Linux / WSL | Windows |
+|---|---|---|
+| `inspect` | ✅ | ✅ |
+| `extract` / `pack` / `rename` | ✅ | ❌ 直接报错退出（NTFS 存不了非 UTF-8 字节名） |
+
+Windows 上请用 WSL 运行写盘类子命令。在 WSL 中，**目标目录与测试临时目录必须位于 Linux 原生文件系统**（如 `~`、`/tmp`）；`/mnt/d/...` 这类 DrvFs 路径会破坏非 UTF-8 文件名字节与权限。
+
+## pack 产物说明（务必告知接收方）
+
+```
+⚠️ arc pack 默认不写 PAX（--pax off）。
+   接收方需满足以下之一才能正确解出中文名：
+     - 使用同一代码页（如 GBK 系统 ↔ Windows ACP=936）
+     - 使用 arc extract（内置分类器）
+   若需跨代码页分发，请使用 --pax on --from-encoding <utf-8|gbk>。
+```
+
+`--pax on` 时要求 `--from-encoding` 能给源目录里**所有**名字正确解码；只要有一个解不出就整体失败、不生成归档（不制造"半对半错"的包）。`--pax off` 时 `--from-encoding` 被静默忽略（脚本里统一传参不会失败）。
+
+## 启动器
+
+| 平台 | 命令 | 运行时探测顺序 |
+|---|---|---|
+| Linux / WSL / Git Bash | `scripts/arc`（纯 ASCII） | `python3` → `python` |
+| Windows PowerShell | `scripts/arc.ps1`（纯 ASCII） | `uv` → `python3` → `python` |
+
+先运行 `arc selfcheck`（或 `arc.ps1 selfcheck`）查看可用运行时；启动器找不到 Python 时输出英文 JSON 并退出 1。
+
+## Gotchas
+
+- 大包（GB 级）：`extract` 用流式复制，不整读进内存；`inspect` 会遍历头部统计大小，超大包请耐心等待（成员数 > 1000 且 stderr 为 TTY 时显示单行进度）。
+- 符号链接：相对目标随同名规则转码；绝对目标原样保留（指向包外）。`extract` 不允许写入目标目录之外：成员名自带 `..`、或目标路径的上级目录是符号链接时，都会直接报错。
+- 以 `tar -czf .` 打包的归档带有 `./` 根成员，`arc` 会把它当作解压根的 no-op 跳过。
+- 硬链接：延迟到最后按映射表恢复，目标先于/后于链接成员都正确。
+- `rename` 遇到「目标名已被占用」、「两个名字改成同一个名字」或「互相改名」的环时一律跳过并报告（exit 2），不做临时名中转、不覆盖；跳到的是整棵子树。
+- `pack --exclude` 用 `fnmatch` 语义：`*` **跨** `/`（`*.log` 能排除所有子目录里的 `.log`）；命中目录直接跳过整棵子树。`--exclude-vcs` 等于排除 `.git .svn .hg .bzr`。
+- 输出编码：`arc.py` 启动时把 stdout/stderr 设为 UTF-8 + `backslashreplace`，在 GBK 终端打印特殊字符名也不会崩溃。
+
+## 反模式（不要做）
+
+- 直接 `tar -xzf` 后在乱码目录上「顺手猜一猜」——先 `arc inspect`。
+- 对着 DUAL 项反复试两种终端编码后手工挑一套，却不记录来源——用 `--from-encoding` 明确写下来。
+- 在 Windows 上用 `arc extract`「能落几个算几个」——不支持，请用 WSL。
+- 在 `/mnt/...` 下做字节名相关的验证——要用 Linux 原生路径。
+
+## 参考
+
+- `references/encoding-model.md`：候选集、DUAL/UNKNOWN、组件化、PAX 策略、bytes 路径基石。
+- `references/error-messages.md`：错误码、五要素报错模板、JSON 契约。
