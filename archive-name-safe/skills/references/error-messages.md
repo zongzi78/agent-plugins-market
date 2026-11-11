@@ -22,7 +22,10 @@
 | `archive-invalid` | 1 | 非 tar、截断、校验和错误、压缩流损坏、成员无中间目录但读不出内容 | 确认文件完整；只支持 tar / tar.gz / tar.bz2 / tar.xz |
 | `platform-unsupported` | 1 | Windows 上运行 `extract` / `pack` / `rename` | 改用 WSL；或先用 `arc inspect`；名字都正常时用系统 `tar -xf` |
 | `unsafe-path` | 1 | 归档含父目录引用 / 绝对路径 / 规范化后越出目标目录（`extract` 整包拒绝，未写任何文件） | 归档可能不可信；先用 `arc inspect` 查看 |
+| `duplicate-target` | 1 | 两个归档成员转码后目标字节相同（如 GBK 版与 UTF-8 版「副本」） | 保留先出现的一个，其余跳过；需要另一个时先解到别的目录再改名 |
 | `target-exists` | 1 | `extract` 目标位置已存在同名项 | 换一个空的 `--dest`，或先处理该文件 |
+| `not-a-directory` | 1 | 成员是目录，但目标位置已被非目录占用 | 换一个空的 `--dest` |
+| `link-target-skipped` | 1 | 硬链接目标成员因冲突被跳过 | 先解出目标成员，再单独处理该硬链接 |
 | `encode-invalid` | 1 | 编码名非法（只接受 `utf-8` / `gbk`）；`pack --pax on` 有名字无法按 `--from-encoding` 解码（不生成归档） | 检查编码名 / 源编码；或改用 `--pax off` |
 | `from-encoding-required` | 1 | `pack --pax on` 未给 `--from-encoding` | 指明源名字节编码 |
 | `link-target-missing` | 1 | 硬链接目标不在归档中 | 归档可能不完整 |
@@ -31,15 +34,30 @@
 | `io-error` | 1 | 列目录 / 读写文件失败 | 检查权限 |
 | `interrupted` | 130 | Ctrl+C | 未完成的写盘内容请人工检查（`status=partial`） |
 
-## 3. 非错误的「需关注项」（exit 2）
+## 3. 回退项（exit 2）
 
 | 情形 | 输出位置 |
 |---|---|
 | DUAL / UNKNOWN 组件原样落盘 | `inspect` 的 `issues`；`extract` 的 `fallback[]` |
-| 目标编码失败的组件回退为原始字节 | `fallback[]`（`cls: encode-failed`） |
+| 目标编码失败的组件回退为原始字节 | `fallback[]`（`cls: encode-failed`，含 `rawHex`） |
+| 符号链接相对目标转码失败 | `fallback[]`（`kind: symlink-target`） |
+
+## 3b. 跳过项与失败项（exit 1，不中止）
+
+| 情形 | 输出位置 |
+|---|---|
+| `extract` 撞名 / 目标已存在 / 目录位置被占 / 硬链接目标缺失或被跳过 | `skipped[]`（`duplicate-target` / `target-exists` / `not-a-directory` / `link-target-*`） |
 | `extract` 跳过特殊文件（FIFO 等） | `skipped[]`（`special-file`） |
-| 目录 / 文件属性设置失败 | `warnings[]` |
 | `rename` 的冲突 / 环 / 无法消解 / 已到位 | `skipped[]`（`skip-conflict` / `skip-cycle` / `skip-unresolved` / `skip-encode`） |
+| 目录 / 文件属性设置失败 | `warnings[]` |
+
+跳过项与失败项都要带 `rawHex`；撞名项另带 `conflictsWith`（对方的目标路径或成员名）。
+
+## 3c. 中止（exit 1）
+
+仅用于环境级故障：成员内容流损坏、IO 错误 / 权限 / 磁盘满、目标路径上级目录是符号链接。
+
+文本模式输出 `[ABORT]` 块：中断位置、已处理数、未处理数、原因、状态；JSON 增加 `aborted: true`、`processed`、`remaining`、`abortReason`。
 
 ## 4. JSON 契约
 

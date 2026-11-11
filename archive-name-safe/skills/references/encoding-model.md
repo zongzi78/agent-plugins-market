@@ -86,3 +86,19 @@ POSIX 上 `os.open` / `os.rename` / `os.scandir` / `os.symlink` 用 bytes 路径
 ## 8. 目标编码失败时的回退
 
 组件能分类（UTF-8/GBK，或 DUAL 已由 `--from-encoding` 消解）但无法编码到目标编码时（例如 emoji 转 GBK），**回退为原始字节**并计入回退项（exit 2）。这保证「解压永远能完成」，且不损伤信息。
+
+### 8.1 encode-failed 不是 UNKNOWN
+
+| | UNKNOWN | encode-failed |
+|---|---|---|
+| 触发点 | 分类器：`utf-8` 与 `gbk` 都解不出 | 转码：解码成功，但 `text.encode(目标编码)` 抛 `UnicodeEncodeError` |
+| `inspect` 能看到吗 | 能（`issues[]`） | **不能**（inspect 不指定目标编码，不转码） |
+| 依赖 `--name-encoding` | 否 | 是（换成 utf-8 就可能成功） |
+| 能否被 `--from-encoding` 救 | 不能 | 不能（只作用于 DUAL） |
+| 处理 | 原样字节 | 原样字节 |
+
+典型成因：名字经历过多次错误转码，字节是合法 UTF-8，解出的字符（`▒`、`Ê`、`ў` 等）不在 GBK 字符集里。
+
+### 8.2 转码后撞名（不属回退）
+
+两个不同成员转成同一编码后得到相同字节（GBK 版「副本」与 UTF-8 版「副本」）。这不是回退，而是**冲突**：保留先出现的一个，后续跳过并报告（exit 1），不覆盖、不中止。

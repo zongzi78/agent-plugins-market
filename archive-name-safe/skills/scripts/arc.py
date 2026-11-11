@@ -16,7 +16,7 @@ import stat
 import sys
 import tarfile
 
-ARC_VERSION = "1.0.0"
+ARC_VERSION = "1.1.0"
 NAME_ENCODINGS = ("utf-8", "gbk")
 _CHUNK = 1024 * 1024
 
@@ -301,7 +301,9 @@ def encode_component(info, name_encoding):
     if info.cls == ASCII:
         return info.raw, False
     if info.unicode is None:
-        return info.raw, False
+        # DUAL / UNKNOWN that no --from-encoding resolved: raw bytes are kept
+        # on purpose, and that has to be reported (revision R-07).
+        return info.raw, True
     try:
         return encode_target(info.unicode, name_encoding), False
     except UnicodeEncodeError:
@@ -925,20 +927,92 @@ def render_inspect_human(out, result):
 # --------------------------------------------------------------------------
 # extract
 # --------------------------------------------------------------------------
-def build_final_rel(m, name_encoding, from_encoding):
-    """Return (final_rel_bytes, fell_back, infos) for one member."""
-    comps = split_components(m.name_raw)
+VERDICT_OK = "ok"
+VERDICT_KEEP_RAW = "keep-raw"
+
+
+def convert_components(comps, pax_comps, name_encoding, from_encoding):
+    """Decode and convert name components (shared by extract and rename).
+
+    Returns (target_bytes, verdicts, infos). Each verdict is one of:
+      VERDICT_OK        the component was converted to `name_encoding`
+                        (ASCII components keep their bytes)
+      VERDICT_KEEP_RAW  the component keeps its original bytes: DUAL/UNKNOWN
+                        without --from-encoding, or the target encoding
+                        cannot represent the decoded characters
+    """
     infos = []
     outs = []
-    fell = False
+    verdicts = []
+    n = len(comps)
     for i, comp in enumerate(comps):
-        pc = pax_component(m.pax_path, i, len(comps)) if m.pax_path else None
+        pc = pax_comps[i] if pax_comps is not None and i < len(pax_comps) else None
         info = resolve_component(comp, pc, from_encoding)
-        data, fb = encode_component(info, name_encoding)
+        data, fell = encode_component(info, name_encoding)
         outs.append(data)
-        fell = fell or fb
+        verdicts.append(VERDICT_KEEP_RAW if fell else VERDICT_OK)
         infos.append(info)
-    return b"/".join(outs), fell, infos
+    return b"/".join(outs), verdicts, infos
+
+
+def convert_name(name_raw, pax_path, name_encoding, from_encoding):
+    """Same as convert_components() for a whole slash-separated name."""
+    comps = split_components(name_raw)
+    pax_comps = [pax_component(pax_path, i, len(comps)) for i in range(len(comps))] if pax_path else None
+    return convert_components(comps, pax_comps, name_encoding, from_encoding)
+
+
+def build_final_rel(m, name_encoding, from_encoding):
+    """Return (final_rel_bytes, fell_back, infos) for one member."""
+    final_rel, verdicts, infos = convert_name(m.name_raw, m.pax_path, name_encoding, from_encoding)
+    return final_rel, VERDICT_KEEP_RAW in verdicts, infos
+
+
+def _skip_item(decision, final_rel, member, plan=None):
+    """Build one entry of the `skipped` list for a pre-detected conflict."""
+    conflict_key = decision.get("conflictsWith")
+    conflicts_with = None
+    if conflict_key is not None:
+        if plan is not None and isinstance(conflict_key, int) and 0 <= conflict_key < len(plan):
+            conflicts_with = disp(text_of(plan[conflict_key][1]))
+        else:
+            conflicts_with = disp(text_of(conflict_key))
+    return {
+        "path": disp(text_of(final_rel)),
+        "rawHex": hexs(member.name_raw),
+        "targetHex": hexs(final_rel),
+        "code": decision.get("reason") or "skipped",
+        "conflictsWith": conflicts_with,
+        "reason": _SKIP_REASON_TEXT.get(decision.get("reason"), decision.get("reason") or ""),
+    }
+
+
+_SKIP_REASON_TEXT = {
+    "duplicate-target": "与本包内另一成员转码后同名",
+    "target-exists": "目标目录中已有同名项",
+    "cycle": "与另一条目互为目标（环）",
+}
+
+
+def plan_conflicts(plan, dest_b):
+    """Pre-detect collisions before writing anything (revision R-05).
+
+    Two archive members can collapse onto one target name (a GBK "副本" and a
+    UTF-8 "副本" become the same bytes after conversion). The shared planner
+    marks both as duplicates so the second one is skipped instead of aborting
+    the whole extraction.
+
+    Returns {index_in_plan: decision} for the entries that must be skipped.
+    """
+    entries = []
+    for index, (m, final_rel, infos) in enumerate(plan):
+        exists = m.kind != "dir" and lstat_or_none(os.path.join(dest_b, final_rel)) is not None
+        entries.append({"key": index, "target": final_rel, "exists": exists})
+    skipped = {}
+    for decision in plan_targets(entries):
+        if decision["op"] != OP_WRITE:
+            skipped[decision["key"]] = decision
+    return skipped
 
 
 def reload_members(args):
@@ -948,6 +1022,14 @@ def reload_members(args):
     tf = open_archive(args.archive)
     try:
         members = iter_members(tf, scan)
+    except (tarfile.TarError, EOFError, OSError, UnicodeError) as exc:
+        tf.close()
+        raise ArcError(
+            "archive-invalid",
+            "归档成员完整性校验失败（%s）: %s" % (type(exc).__name__, args.archive),
+            "该归档可能已截断；请重新获取，或先用 `arc inspect` 检查",
+            status="not-written",
+        )
     except Exception:
         tf.close()
         raise
@@ -1001,6 +1083,7 @@ def cmd_extract(args, out):
                     )
             link_map[m.name_raw] = final_rel
             plan.append((m, final_rel, infos))
+        skips = plan_conflicts(plan, os.fsencode(args.dest))
         if unsafe:
             for item in unsafe:
                 out.info("[UNSAFE] %s  (%s)  原始字节 %s" % (item["path"], item["reason"], item["rawHex"]))
@@ -1016,6 +1099,7 @@ def cmd_extract(args, out):
             "dirs": sum(1 for p in plan if p[0].kind == "dir"),
             "links": sum(1 for p in plan if p[0].kind == "symlink"),
             "fallback": len(fallback),
+            "skipped": len(skips),
         }
         result = {
             "ok": True,
@@ -1030,65 +1114,115 @@ def cmd_extract(args, out):
             "failed": [],
             "warnings": [],
             "written": 0,
+            "aborted": False,
+            "processed": 0,
+            "remaining": 0,
+            "abortReason": None,
+            "memberCount": len(plan),
         }
+        result["skipped"] = [
+            dict(
+                _skip_item(decision, plan[index][1], plan[index][0], plan),
+            )
+            for index, decision in sorted(skips.items())
+        ]
         if not args.apply:
             out.info("解压计划（dry-run；加 --apply 才写盘）")
             out.info("  目标目录  %s" % args.dest)
             enc_note = "（--from-encoding %s）" % from_encoding if from_encoding else "（未指定 --from-encoding：DUAL/UNKNOWN 原样落盘）"
             out.info("  目标编码  %s %s" % (name_encoding, enc_note))
             out.info("  成员      %d（文件 %d，目录 %d，符号链接 %d）" % (counts["members"], counts["files"], counts["dirs"], counts["links"]))
+            out.info("  跳过项    %d（目标已存在 / 与本包内成员转码后同名）" % len(skips))
             out.info("  回退项    %d" % counts["fallback"])
+            for index, _decision in sorted(skips.items()):
+                m, final_rel, _infos = plan[index]
+                out.info("    [skip] %s  %s" % (_decision["reason"], disp(text_of(final_rel))))
             for item in fallback:
                 out.info("    [%s] %s  %s" % (item["cls"], item.get("component", ""), item["path"]))
-            code = 2 if fallback else 0
+            code = exit_code(False, skips, fallback)
             finalize(result, code, written=False)
             if code:
-                result["error"] = "存在回退项（DUAL/UNKNOWN 将原样落盘）"
-                result["hint"] = "加 --from-encoding 消解 DUAL，或加 --apply 查看实际结果"
+                if skips:
+                    result["error"] = "有 %d 个成员会因目标已存在被跳过" % len(skips)
+                    result["hint"] = "换一个空的 --dest，或用 --json 查看跳过清单"
+                else:
+                    result["error"] = "存在回退项（DUAL/UNKNOWN 将原样落盘）"
+                    result["hint"] = "加 --from-encoding 消解 DUAL，或加 --apply 查看实际结果"
             if out.json_mode:
                 out.emit_json(result)
             return code
-        execute_extract(plan, link_map, args.dest, out, result)
-        code = 1 if result["failed"] else (2 if (fallback or result["skipped"] or result["warnings"]) else 0)
+        execute_extract(plan, link_map, skips, args.dest, out, result)
+        code = exit_code(result["failed"], result["skipped"] or result["aborted"], fallback)
         finalize(result, code, written=result["written"])
-        if code:
-            result["error"] = "解压未完全成功（%d 个成员失败）" % len(result["failed"]) if code == 1 else "存在回退/跳过项"
-            result["hint"] = "查看 failed / fallback / skipped 清单"
+        if code == 1:
+            if result["aborted"]:
+                result["error"] = "解压已中止（%s）" % (result["abortReason"] or "未提供原因")
+            else:
+                result["error"] = "解压未完全成功（失败 %d，跳过 %d）" % (len(result["failed"]), len(result["skipped"]))
+            result["hint"] = "查看 failed / skipped / fallback 清单"
+        elif code == 2:
+            result["error"] = "存在回退项（原样字节）"
+            result["hint"] = "加 --from-encoding 消解 DUAL；encode 失败项只能保持原字节"
         if out.json_mode:
             out.emit_json(result)
         out.info("")
-        out.info("解压完成")
+        out.info("解压中止" if result["aborted"] else "解压完成")
         out.info("  已写入    %d" % result["written"])
         out.info("  失败      %d" % len(result["failed"]))
         out.info("  跳过      %d" % len(result["skipped"]))
         out.info("  回退项    %d" % counts["fallback"])
-        for item in result["failed"]:
-            out.info("    [FAIL] %s: %s" % (item["path"], item["reason"]))
-        if result["failed"]:
-            return 1
-        if fallback or result["skipped"] or result["warnings"]:
-            return 2
-        return 0
+        report_entries(out, "失败项", result["failed"])
+        report_entries(out, "跳过项（目标已存在，未覆盖）", result["skipped"])
+        report_entries(out, "回退项（保持原始字节）", result["fallback"])
+        if result["aborted"]:
+            report_abort(out, result["processed"], result["memberCount"], result["written"], result["abortReason"])
+        else:
+            out.info("")
+            out.info("状态：%s" % ("部分已写盘（%s）" % args.dest if result["written"] else "未写盘"))
+        return code
     finally:
         tf.close()
 
 
+class MemberSkip(Exception):
+    """A single-member problem: skip this member and keep going (R-01)."""
+
+    def __init__(self, code, message):
+        Exception.__init__(self, message)
+        self.code = code
+        self.message = message
+
+
+class MemberAbort(Exception):
+    """A problem that invalidates the rest of the run: stop here (R-02)."""
+
+    def __init__(self, code, message):
+        Exception.__init__(self, message)
+        self.code = code
+        self.message = message
+
+
 def _write_member(m, target, link_map, dest_b, result):
-    """Write one member; raise OSError / ArcError on failure. Returns kind."""
+    """Write one member.
+
+    Raises MemberSkip for a problem that only affects this member, MemberAbort
+    for one that makes the rest of the run meaningless, and OSError for an
+    environment failure (also treated as an abort by the caller).
+    """
     ensure_parent(target)
     if m.kind == "dir":
         existing = lstat_or_none(target)
         if existing is None:
             os.mkdir(target)
         elif stat.S_ISLNK(existing.st_mode) or not stat.S_ISDIR(existing.st_mode):
-            raise OSError(errno.EEXIST, "目标已存在且不是目录")
+            raise MemberSkip("not-a-directory", "目标位置已被非目录占用: %s" % disp(text_of(m.name_raw)))
         return "dir"
     if lstat_or_none(target) is not None:
-        raise _target_exists(m.name_raw)
+        raise MemberSkip("target-exists", "目标已存在，不覆盖: %s" % disp(text_of(m.name_raw)))
     if m.kind == "file":
         src = m.tf.extractfile(m.info)
         if src is None:
-            raise ArcError("archive-invalid", "无法读取成员内容: %s" % disp(text_of(m.name_raw)), "该归档可能不完整")
+            raise MemberAbort("archive-invalid", "无法读取成员内容: %s" % disp(text_of(m.name_raw)))
         with open(target, "xb") as fout:
             shutil.copyfileobj(src, fout, _CHUNK)
         src.close()
@@ -1110,6 +1244,10 @@ def _write_member(m, target, link_map, dest_b, result):
                     continue
                 link_info = resolve_component(part, m.pax_linkpath, result["fromEncoding"])
                 enc, _fb = encode_component(link_info, result["nameEncoding"])
+                if _fb:
+                    result["fallback"].append(
+                        {"path": disp(text_of(m.name_raw)), "component": disp(text_of(part)), "cls": "encode-failed", "rawHex": hexs(part), "kind": "symlink-target"}
+                    )
                 parts.append(enc)
             tgt = b"/".join(parts)
         os.symlink(tgt, target)
@@ -1117,24 +1255,21 @@ def _write_member(m, target, link_map, dest_b, result):
     if m.kind == "hardlink":
         src_rel = link_map.get(m.link_raw)
         if src_rel is None:
-            raise ArcError(
-                "link-target-missing",
-                "硬链接目标不在归档中: %s" % disp(text_of(m.link_raw)),
-                "该归档可能不完整；先解出目标成员再单独处理该链接",
-            )
+            raise MemberSkip("link-target-missing", "硬链接目标不在归档中: %s" % disp(text_of(m.link_raw)))
         if lstat_or_none(os.path.join(dest_b, src_rel)) is None:
-            raise OSError(errno.ENOENT, "硬链接目标尚未解出")
+            raise MemberSkip("link-target-skipped", "硬链接目标未解出（可能已被跳过）: %s" % disp(text_of(m.link_raw)))
         os.link(os.path.join(dest_b, src_rel), target)
         return "hardlink"
     return "special"
 
 
-def execute_extract(plan, link_map, dest, out, result):
+def execute_extract(plan, link_map, skips, dest, out, result):
     dest_b = os.fsencode(dest)
     created_dest = False
     written = 0
     dirs = []
     failed = []
+    skipped = result["skipped"]
     if not os.path.isdir(dest_b):
         try:
             os.makedirs(dest_b, exist_ok=True)
@@ -1144,28 +1279,42 @@ def execute_extract(plan, link_map, dest, out, result):
     # Pass order: directories, files, symlinks, then hardlinks (decision doc
     # §1.4: hard links last, their targets may not be extracted yet).
     aborted = False
+    abort_reason = None
+    processed = 0
     progress = Progress(len(plan), out)
     done = 0
     try:
         for kind in ("dir", "file", "symlink", "hardlink", "special"):
             if aborted:
                 break
-            for m, final_rel, infos in plan:
+            for index, (m, final_rel, infos) in enumerate(plan):
+                if aborted:
+                    break
                 if m.kind != kind:
+                    continue
+                processed = index + 1
+                if index in skips:
+                    # Pre-detected conflict (duplicate target / target exists):
+                    # skip this member and keep going (revision R-01).
+                    out.info("[SKIP] %s: %s" % (disp(text_of(final_rel)), skips[index].get("reason")))
                     continue
                 target = os.path.join(dest_b, final_rel)
                 try:
                     if not walk_path_is_plain(dest_b, final_rel):
-                        raise ArcError(
+                        raise MemberAbort(
                             "unsafe-path",
                             "目标路径中的上级目录是符号链接，拒绝写入以免逃出目标目录: %s" % disp(text_of(final_rel)),
-                            "目标目录中已存在同名符号链接；请换一个空的 --dest",
                         )
                     got = _write_member(m, target, link_map, dest_b, result)
-                except ArcError as exc:
-                    failed.append({"path": disp(text_of(final_rel)), "reason": exc.message})
+                except MemberSkip as exc:
+                    skipped.append({"path": disp(text_of(final_rel)), "rawHex": hexs(m.name_raw), "targetHex": hexs(final_rel), "code": exc.code, "reason": exc.message})
+                    out.info("[SKIP] %s: %s" % (disp(text_of(final_rel)), exc.message))
+                    continue
+                except MemberAbort as exc:
+                    failed.append({"path": disp(text_of(final_rel)), "rawHex": hexs(m.name_raw), "code": exc.code, "reason": exc.message})
                     out.info("[FAIL] %s: %s" % (disp(text_of(final_rel)), exc.message))
                     aborted = True
+                    abort_reason = "%s: %s" % (exc.code, exc.message)
                     break
                 except OSError as exc:
                     if m.kind == "file" and lstat_or_none(target) is not None:
@@ -1173,14 +1322,17 @@ def execute_extract(plan, link_map, dest, out, result):
                             os.remove(target)
                         except OSError:
                             pass
-                    failed.append(failure(final_rel, exc))
+                    item = failure(final_rel, exc)
+                    item["rawHex"] = hexs(m.name_raw)
+                    failed.append(item)
                     out.info("[FAIL] %s: %s" % (disp(text_of(final_rel)), exc))
                     aborted = True
+                    abort_reason = "io-error: %s" % exc
                     break
                 if got == "dir":
                     dirs.append((target, m))
                 elif got == "special":
-                    result["skipped"].append({"path": disp(text_of(final_rel)), "reason": "special-file"})
+                    skipped.append({"path": disp(text_of(final_rel)), "rawHex": hexs(m.name_raw), "targetHex": hexs(final_rel), "code": "special-file", "reason": "特殊文件（typeflag=%r）不解封" % m.type})
                     out.info("[SKIP] 特殊文件 %s（typeflag=%r）" % (disp(text_of(final_rel)), m.type))
                     continue
                 written += 1
@@ -1205,6 +1357,102 @@ def execute_extract(plan, link_map, dest, out, result):
             pass
     result["written"] = written
     result["failed"] = failed
+    result["aborted"] = aborted
+    result["processed"] = processed
+    result["remaining"] = len(plan) - processed if aborted else 0
+    result["abortReason"] = abort_reason
+
+
+OP_WRITE = "write"
+OP_SKIP_DUPLICATE = "skip-duplicate-target"
+OP_SKIP_EXISTS = "skip-exists"
+OP_SKIP_CYCLE = "skip-cycle"
+
+
+def plan_targets(entries):
+    """Shared conflict planner for extract and rename (decision doc §5.4).
+
+    entries: [{"key": bytes, "target": bytes or None, "exists": bool}]
+      key     source identity (member name bytes / old directory-entry name)
+      target  bytes the source would be written as, None = this batch does
+              not write it (unresolved / encode-failed / unchanged)
+      exists  True when the target is already occupied by something outside
+              this batch (filesystem lstat for extract, pre-rename directory
+              state for rename)
+
+    Returns [{"key", "target", "op", "reason", "conflictsWith"}] with op in
+    {OP_WRITE, OP_SKIP_DUPLICATE, OP_SKIP_EXISTS, OP_SKIP_CYCLE}. Two sources
+    that collapse onto one target are both skipped: os.rename / open() would
+    otherwise silently destroy the first one.
+    """
+    targets = {}
+    for entry in entries:
+        if entry["target"] is None:
+            continue
+        targets.setdefault(entry["target"], []).append(entry["key"])
+    decisions = []
+    for entry in entries:
+        key = entry["key"]
+        target = entry["target"]
+        if target is None:
+            decisions.append({"key": key, "target": None, "op": OP_WRITE, "reason": None, "conflictsWith": None})
+            continue
+        rivals = [k for k in targets.get(target, []) if k != key]
+        # Keep the first source (archive / directory order is stable) and skip
+        # the later ones; never let two members overwrite each other.
+        if rivals and rivals[0] < key:
+            decisions.append({"key": key, "target": target, "op": OP_SKIP_DUPLICATE, "reason": "duplicate-target", "conflictsWith": rivals[0]})
+        elif entry.get("cycle"):
+            decisions.append({"key": key, "target": target, "op": OP_SKIP_CYCLE, "reason": "cycle", "conflictsWith": entry.get("cycleWith")})
+        elif entry.get("exists"):
+            decisions.append({"key": key, "target": target, "op": OP_SKIP_EXISTS, "reason": "target-exists", "conflictsWith": None})
+        else:
+            decisions.append({"key": key, "target": target, "op": OP_WRITE, "reason": None, "conflictsWith": None})
+    return decisions
+
+
+def report_entries(out, title, items, streams=None):
+    """Print a detail block: path, raw bytes, code and reason for each item."""
+    if not items:
+        return
+    out.info("")
+    out.info(title)
+    for item in items:
+        out.info("  %s" % item.get("path", ""))
+        if item.get("rawHex"):
+            out.info("    原始字节  %s" % item["rawHex"])
+        if item.get("targetHex") and item.get("targetHex") != item.get("rawHex"):
+            out.info("    转码后    %s" % item["targetHex"])
+        if item.get("conflictsWith"):
+            out.info("    撞名对象  %s" % item["conflictsWith"])
+        if item.get("code") or item.get("reason"):
+            detail = ""
+            if item.get("reason") and item.get("reason") != item.get("code"):
+                detail = "：" + item["reason"]
+            out.info("    原因      %s%s" % (item.get("code") or "", detail))
+
+
+def report_abort(out, processed, total, written, reason):
+    """Print the abort block; an interrupted run must never look finished."""
+    out.info("")
+    out.info("[ABORT] 遇到无法继续的错误，已中止")
+    out.info("  中断位置    第 %d/%d 个成员" % (processed, total))
+    out.info("  已处理      %d 个" % processed)
+    out.info("  未处理      %d 个（不会写入）" % max(0, total - processed))
+    out.info("  原因        %s" % reason)
+    out.info("  状态        %s" % ("部分已写盘（目标目录不完整）" if written else "未写盘"))
+
+
+def exit_code(failed, skipped, fallback):
+    """Single exit-code policy (revision R-06).
+
+    0 clean / 1 error, abort, or anything skipped / 2 fallback-only.
+    """
+    if failed or skipped:
+        return 1
+    if fallback:
+        return 2
+    return 0
 
 
 def _target_exists(name_raw):
@@ -1388,29 +1636,38 @@ def plan_renames(items, name_encoding):
                 continue
             new, fell = encode_component(info, name_encoding)
             new_of[it["old"]] = None if fell else new
-        # Two distinct sources mapping to one new name: os.rename would
-        # silently overwrite the first one, so every involved item conflicts.
-        targets = {}
+        # Shared conflict planner (revision R-05): the same rules extract uses,
+        # so both subcommands agree on what "one target, two sources" means.
+        entries = []
         for it in group:
             new = new_of[it["old"]]
             if new is None or new == it["old"]:
+                entries.append({"key": it["old"], "target": None})
                 continue
-            targets.setdefault(new, []).append(it["old"])
+            # Cycle: this item's target is another item's *current* name, and
+            # that item is itself being renamed somewhere else.
+            partner = new_of.get(new) if new in old_names else None
+            cycle = partner is not None and partner != new
+            occupied = new in old_names and not cycle
+            entries.append({"key": it["old"], "target": new, "exists": occupied, "cycle": cycle, "cycleWith": new if cycle else None})
+        planned = dict((d["key"], d) for d in plan_targets(entries))
         for it in group:
             info = it["info"]
             new = new_of[it["old"]]
+            decision = planned[it["old"]]
             if new is None:
                 op = "skip-unresolved" if info.unicode is None else "skip-encode"
-                decisions.append({"dir_key": dir_key, "old": it["old"], "new": None, "op": op})
             elif new == it["old"]:
-                decisions.append({"dir_key": dir_key, "old": it["old"], "new": None, "op": "none"})
-            elif new in old_names:
-                op = "skip-cycle" if new_of.get(new) == it["old"] else "skip-conflict"
-                decisions.append({"dir_key": dir_key, "old": it["old"], "new": new, "op": op})
-            elif len(targets.get(new, ())) > 1:
-                decisions.append({"dir_key": dir_key, "old": it["old"], "new": new, "op": "skip-conflict"})
+                op = "none"
+            elif decision["op"] == OP_SKIP_DUPLICATE:
+                op = "skip-conflict"
+            elif decision["op"] == OP_SKIP_CYCLE:
+                op = "skip-cycle"
+            elif decision["op"] == OP_SKIP_EXISTS:
+                op = "skip-conflict"
             else:
-                decisions.append({"dir_key": dir_key, "old": it["old"], "new": new, "op": "rename"})
+                op = "rename"
+            decisions.append({"dir_key": dir_key, "old": it["old"], "new": None if op in ("none", "skip-unresolved", "skip-encode") else new, "op": op})
     return decisions
 
 
@@ -1509,7 +1766,7 @@ def cmd_rename(args, out):
         )
         for item in result["skipped"]:
             out.info("  跳过  %s  (%s)" % (item["path"], item["reason"]))
-        code = 2 if result["skipped"] else 0
+        code = exit_code(False, result["skipped"], False)
         finalize(result, code, written=False)
         if code:
             result["error"] = "存在无法安全改名的条目（冲突/环/无法消解）"
@@ -1551,7 +1808,7 @@ def cmd_rename(args, out):
         except OSError as exc:
             result["failed"].append(failure(src_rel, exc))
             out.info("[FAIL] %s: %s" % (disp(text_of(src_rel)), exc))
-    code = 1 if result["failed"] else (2 if result["skipped"] else 0)
+    code = exit_code(result["failed"], result["skipped"], False)
     finalize(result, code, written=len(result["renamed"]))
     if code:
         result["error"] = "改名未完全成功（%d 个失败）" % len(result["failed"]) if code == 1 else "存在跳过项"
@@ -1559,9 +1816,7 @@ def cmd_rename(args, out):
     if out.json_mode:
         out.emit_json(result)
     out.info("改名 %d，失败 %d，跳过 %d" % (len(result["renamed"]), len(result["failed"]), len(result["skipped"])))
-    if result["failed"]:
-        return 1
-    return 2 if result["skipped"] else 0
+    return exit_code(result["failed"], result["skipped"], False)
 
 
 # --------------------------------------------------------------------------
