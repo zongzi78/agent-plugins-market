@@ -23,14 +23,15 @@ description: >-
 
 | 命令 | 作用 | 写盘 |
 |---|---|---|
-| `arc inspect <archive> [--json] [--verbose]` | 只读体检：格式、压缩、名字分布（ASCII/UTF-8/GBK/DUAL/UNKNOWN）、不安全路径、建议命令 | 否 |
+| `arc inspect <archive> [--json]` | 只读体检：格式、压缩、名字分布（按成员，ASCII/UTF-8/GBK/DUAL/UNKNOWN）、DUAL/UNKNOWN 明细、不安全路径、建议命令 | 否 |
 | `arc extract <archive> --dest <dir> --name-encoding <utf-8\|gbk> [--from-encoding <utf-8\|gbk>] [--apply]` | 按目标编码解压 | 仅 `--apply` |
 | `arc pack <dir> <archive> [--pax on\|off] [--from-encoding <enc>] [--exclude <pat>]... [--exclude-vcs] [--apply]` | 打包成 gzip tar | 仅 `--apply` |
 | `arc rename <dir> --to-encoding <utf-8\|gbk> [--from-encoding <enc>] [--apply]` | 目录内名字批量转码 | 仅 `--apply` |
 
 - 编码取值只有 `utf-8` / `gbk`（不接受 `ascii`、`gb18030`）。
 - `--json`：stdout 只输出一份 JSON（英文 camelCase key）；人眼信息走 stderr。错误 JSON 为 `{ok:false, error, exitCode, hint, status, code}`。
-- `--verbose`：逐条列出全部成员（`inspect`）或全部决策（`rename`）。
+- `--verbose` / `-v`：**已废弃**，接受但忽略（默认即全部列出）。
+- 名字一律以「双视图」展示：每条名字给出 `原始字节`（整条路径 hex）与 `UTF-8：`、`GBK：` 两种解释；解不出的字节用 `\xNN`。
 
 ## 推荐工作流
 
@@ -47,13 +48,16 @@ description: >-
 | 1 | 错误或未完全成功：参数错、归档损坏/不存在、**不安全路径**、写盘失败、**中止**、**存在跳过项或失败项**、Windows 上的写盘类子命令 |
 | 2 | 执行成功，但存在**回退项**（DUAL/UNKNOWN 原样落盘、encode 失败回退），成员全部处理完毕 |
 
+> 修订（1.2.0）：名字分布改为按成员统计；`inspect` 的 DUAL/UNKNOWN/不安全路径改为双视图块（一成员一块，全部列出）；`extract --apply` 过程只显示进度，逐条结果集中到结束后的清单；`rename` 改为紧凑式（原始字节 hex -> 新名文本）；`pack` 与其它子命令统一风格；JSON 名字字段改为 `rawHex`/`utf8`/`gbk`，建议命令改为 `suggestedCommands` 数组；`--verbose` 废弃。
+
 > 修订（1.1.0）：**跳过项**（目标已存在、转码后撞名、冲突/环、特殊文件）归入 exit 1——「有成员没有按计划完成」不算成功。中止（归档损坏、IO 错误、路径逃逸）同样 exit 1。区分是否中止请看 JSON 的 `aborted` 字段与 `[ABORT]` 报告块。
 
 ## 关键概念
 
 - **DUAL 极常见**：UTF-8 中文名有超过一半的字节能同时按 GBK 解出另一个结果（例如 UTF-8「测试文件」按 GBK 读成「娴嬭瘯鏂囦欢」）。`arc` 遇到 DUAL **不猜**，原样落盘并报告；要消解请显式给 `--from-encoding`。
 - **UNKNOWN**：既非合法 UTF-8 也非合法 GBK（通常是多次错误转码的产物），永远原样落盘，任何参数都救不回来。
-- **逐路径组件判定**：`文档/报告.pdf` 的「文档」「报告.pdf」分别判定，一个 DUAL 的父目录不会连累子文件。
+- **逐路径组件判定（写盘）**：`文档/报告.pdf` 的「文档」「报告.pdf」分别判定，一个 DUAL 的父目录不会连累子文件的转码结果。
+- **按成员统计（展示）**：`inspect` 的名字分布按**成员**归类，每个成员归入唯一一类（优先级 UNKNOWN > DUAL > GBK > UTF-8 > ASCII），五类之和等于成员数。
 - **转码后撞名**：包里可能同时有 GBK 字节的「副本」和 UTF-8 字节的「副本」，转成同一编码后字节相同。`extract` / `rename` 统一按「保留先出现的那个，后续跳过并报告」处理，**不会覆盖、也不会因此中止**。
 - **PAX**：`inspect` 会报告原始格式；`extract` 主路径只看 name[] 字节，仅在某个组件为 UNKNOWN 时才用 PAX 的 `path` 兜底（`hdrcharset=BINARY` 也能正确还原）。
 

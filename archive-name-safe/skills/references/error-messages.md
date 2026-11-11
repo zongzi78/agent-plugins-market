@@ -39,7 +39,10 @@
 | 情形 | 输出位置 |
 |---|---|
 | DUAL / UNKNOWN 组件原样落盘 | `inspect` 的 `issues`；`extract` 的 `fallback[]` |
-| 目标编码失败的组件回退为原始字节 | `fallback[]`（`cls: encode-failed`，含 `rawHex`） |
+| DUAL 未指定 `--from-encoding` | `fallback[]`（`code: dual-unresolved`） |
+| UNKNOWN 组件 | `fallback[]`（`code: unknown`） |
+| 目标编码失败的组件回退为原始字节 | `fallback[]`（`code: encode-failed`） |
+| 符号链接目标无法转码 | `fallback[]`（`code: symlink-target`） |
 | 符号链接相对目标转码失败 | `fallback[]`（`kind: symlink-target`） |
 
 ## 3b. 跳过项与失败项（exit 1，不中止）
@@ -51,7 +54,7 @@
 | `rename` 的冲突 / 环 / 无法消解 / 已到位 | `skipped[]`（`skip-conflict` / `skip-cycle` / `skip-unresolved` / `skip-encode`） |
 | 目录 / 文件属性设置失败 | `warnings[]` |
 
-跳过项与失败项都要带 `rawHex`；撞名项另带 `conflictsWith`（对方的目标路径或成员名）。
+跳过项与失败项的名字一律使用名字对象 `{rawHex, utf8, gbk}`（`rawHex` 为整条路径字节）；撞名项另带 `conflictsWith`（同为名字对象）。
 
 ## 3c. 中止（exit 1）
 
@@ -67,7 +70,8 @@
 ```
 
 - 决策文档 §7.1 规定的键 `ok/error/exitCode/hint` 始终保持；`status`、`code` 为向后兼容的扩展键。
-- 成功时 `ok: true`，各子命令输出各自的清单字段（key 为英文 camelCase，例如 `distribution`、`issues`、`unsafe`、`suggestedCommand`、`fallback`、`skipped`、`failed`、`renamed`）。
+- 成功时 `ok: true`，各子命令输出各自的清单字段（key 为英文 camelCase，例如 `distributionUnit`、`distribution`、`issues`、`unsafe`、`suggestedCommands`、`fallback`、`skipped`、`failed`、`renamed`）。
+- **名字对象**：凡出现名字的清单项一律为 `{"rawHex": "...", "utf8": "...", "gbk": "..."}`（不再使用 `path` 字段）；`utf8`/`gbk` 为整条路径按该编码解释的结果，解不出的组件用 `\xNN`。
 - 原始字节一律用**小写十六进制、无分隔**字符串（`rawHex`）。
 - `--json` 时 stdout 只有一份 JSON；人眼信息与进度走 stderr。
 
