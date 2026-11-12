@@ -6,8 +6,8 @@
 
 模块地图（按分区顺序）：
   §1 常量        版本、编码取值、五分类与归类优先级
-  §2 输出层      reconfig_io / Out / Progress / TextReport（报表基元）/ render_bytes
-  §3 名字层      classify / NameInfo / resolve_component / NameView / Name / count_members
+  §2 输出层      reconfig_io / render_view / Out / Progress / TextReport（报表基元）
+  §3 名字层      classify / NameInfo / resolve_path / NameView / Name / count_members
   §4 路径安全    normalize_rel / safe_relpath / is_root_member / walk_path_is_plain
   §5 归档读取    detect_compression / scan_raw / open_archive / Member / iter_members / TarWriter
   §6 名字转换    Converter / Converted / Fallback；ConflictPlanner / ConflictDecision
@@ -33,7 +33,7 @@ import tarfile
 # --------------------------------------------------------------------------
 # §1 常量
 # --------------------------------------------------------------------------
-ARC_VERSION = "1.2.0"
+ARC_VERSION = "1.3.0"
 NAME_ENCODINGS = ("utf-8", "gbk")
 _CHUNK = 1024 * 1024
 
@@ -42,9 +42,6 @@ ASCII, UTF8, GBK, DUAL, UNKNOWN = "ascii", "utf8", "gbk", "dual", "unknown"
 CLASS_RANK = (UNKNOWN, DUAL, GBK, UTF8, ASCII)
 CLASS_ORDER = (ASCII, UTF8, GBK, DUAL, UNKNOWN)  # 展示顺序（分布表固定五行）
 _CLS_LABEL = {ASCII: "ASCII", UTF8: "UTF-8", GBK: "GBK", DUAL: "DUAL", UNKNOWN: "UNKNOWN"}
-
-VERDICT_OK = "ok"
-VERDICT_KEEP_RAW = "keep-raw"
 
 # 回退项代码（extract）
 FB_DUAL = "dual-unresolved"
@@ -132,8 +129,13 @@ def reconfig_io():
             pass
 
 
+def render_view(raw, enc):
+    """整条路径按 enc 解码；非法字节用替换字符 U+FFFD 呈现（决策 v1.3 4.5）。"""
+    return raw.decode(enc, "replace")
+
+
 def render_bytes(raw):
-    """可打印 ASCII（0x20-0x7E，含反斜杠）原样；其余字节输出小写 \\xNN。"""
+    """仅 err_text 使用的错误消息兜底；名字展示一律走 render_view。"""
     return "".join(chr(b) if 0x20 <= b < 0x7F else "\\x%02x" % b for b in raw)
 
 
@@ -203,20 +205,36 @@ def _isatty(stream):
 
 
 class Progress(object):
-    """stderr 单行原地刷新的进度；仅 TTY、非 JSON、成员数 > 1000 时启用。"""
+    """stderr 单行原地刷新的进度；仅 TTY、非 JSON 时启用。
 
-    def __init__(self, total, out, enabled=True):
+    total=None 表示分母未知（扫描阶段），只显示计数；有分母时进度单调递增。
+    """
+
+    def __init__(self, total, out, enabled=True, label="处理中"):
         self.total = total
-        self.enabled = enabled and total > 1000 and not out.json_mode and _isatty(sys.stderr)
+        self.label = label
+        self.enabled = enabled and not out.json_mode and _isatty(sys.stderr) and (total is None or total > 1000)
         self._last = 0
         self._dirty = False
+
+    def tick(self):
+        """分母未知时的计数推进。"""
+        if not self.enabled:
+            return
+        self._last += 1
+        if self._last % 500 == 0:
+            sys.stderr.write("\r%s %d" % (self.label, self._last))
+            sys.stderr.flush()
+            self._dirty = True
 
     def update(self, i, extra=""):
         if not self.enabled:
             return
+        if self.total is None:
+            return self.tick()
         step = max(1, self.total // 100)
         if i == self.total or i - self._last >= step:
-            sys.stderr.write("\r处理中 %d/%d %s" % (i, self.total, extra))
+            sys.stderr.write("\r%s %d/%d %s" % (self.label, i, self.total, extra))
             sys.stderr.flush()
             self._last = i
             self._dirty = True
@@ -254,19 +272,18 @@ class TextReport(object):
         for label, value in rows:
             self.kv(label, value)
 
-    def name_block(self, extra=(), name=None, raw=None, utf8=None, gbk=None, label=None):
-        """名字双视图块（决策 v1.2 4.2.3 / 4.5）：
+    def name_block(self, extra=(), name=None, raw=None, utf8=None, gbk=None):
+        """名字双视图块（决策 v1.3 4.5）：
 
               原始字节：<hex>
-                UTF-8：  <utf8 或 （解不出）>
-                GBK：    <gbk 或 （解不出）>
+                UTF-8：  <整条路径按 UTF-8 解码>
+                GBK：    <整条路径按 GBK 解码>
             <extra 行，按原样输出>
         """
         if name is not None:
             view = name.view() if isinstance(name, Name) else name
             raw, utf8, gbk = view.raw, view.utf8, view.gbk
-        head = "  原始字节：%s" % raw.hex() if label is None else "  %s: %s" % (label, raw.hex())
-        self.out.info(head)
+        self.out.info("  原始字节：%s" % raw.hex())
         self.out.info("    UTF-8：  %s" % view_text(utf8))
         self.out.info("    GBK：    %s" % view_text(gbk))
         for line in extra:
@@ -299,8 +316,8 @@ def cls_label(cls):
 
 
 def view_text(text):
-    """视图文本：None（空名字）→ '（解不出）'；其余原样。"""
-    return "（解不出）" if text is None else text
+    """视图文本：整条解码结果原样输出（非法字节已由 render_view 替换为 U+FFFD）。"""
+    return "" if text is None else text
 
 
 # --------------------------------------------------------------------------
@@ -366,11 +383,14 @@ def check_encoding(name):
     )
 
 
-def split_components(raw):
-    return [c for c in raw.split(b"/") if c]
+def clear_surrogates(text):
+    """surrogateescape 文本 → 原始字节。"""
+    return text.encode("utf-8", "surrogateescape")
 
 
 class NameInfo(object):
+    """一条名字（整条路径）的解析结果。unicode 为 None 表示 DUAL/UNKNOWN。"""
+
     __slots__ = ("raw", "cls", "unicode", "source")
 
     def __init__(self, raw, cls, unicode_, source="raw"):
@@ -383,21 +403,15 @@ class NameInfo(object):
         return "NameInfo(%r, %s, %r, %s)" % (self.raw, self.cls, self.unicode, self.source)
 
 
-def pax_component(pax_path, index, n_components):
-    """PAX path 中第 index 个组件的文本，结构不匹配时返回 None。"""
-    if not pax_path:
-        return None
-    comps = split_components(raw_of(pax_path))
-    if len(comps) != n_components:
-        return None
-    return text_of(comps[index])
+def resolve_path(raw, pax_path=None, from_encoding=None):
+    """整条路径的编码解析（决策 v1.3 4.2~4.4）。
 
-
-def resolve_component(raw, pax_comp=None, from_encoding=None):
-    """解析单个路径组件（决策文档 §5.2 + D-03）。"""
+    - 整条 UNKNOWN 且 PAX 文本可分类时，采用 PAX 文本；
+    - 整条 DUAL 且给了 from-encoding 时，按 from-encoding 解。
+    """
     cls, text = classify(raw)
-    if cls == UNKNOWN and pax_comp is not None:
-        cand = raw_of(pax_comp) if has_surrogates(pax_comp) else pax_comp.encode("utf-8")
+    if cls == UNKNOWN and pax_path is not None:
+        cand = clear_surrogates(pax_path) if has_surrogates(pax_path) else pax_path.encode("utf-8")
         c2, t2 = classify(cand)
         if c2 != UNKNOWN:
             return NameInfo(raw, c2, t2, "pax")
@@ -406,100 +420,36 @@ def resolve_component(raw, pax_comp=None, from_encoding=None):
     return NameInfo(raw, cls, text, "raw")
 
 
-def encode_component(info, name_encoding):
-    """返回 (bytes, fell_back)：ASCII 保留原字节，其余按分类结果重编码。"""
-    if info.cls == ASCII:
-        return info.raw, False
-    if info.unicode is None:
-        # DUAL / UNKNOWN 未被 --from-encoding 消解：按设计保留原始字节（R-07）
-        return info.raw, True
-    try:
-        return encode_target(info.unicode, name_encoding), False
-    except UnicodeEncodeError:
-        return info.raw, True
-
-
-class Part(object):
-    """名字中的一个片段：key=None 表示结构片段（'' / '.' / '..'），原样保留。"""
-
-    __slots__ = ("key", "cls", "utf8", "gbk", "source")
-
-    def __init__(self, key, cls, utf8, gbk, source="raw"):
-        self.key = key
-        self.cls = cls
-        self.utf8 = utf8
-        self.gbk = gbk
-        self.source = source
-
-    def __repr__(self):
-        return "Part(%r, %s)" % (self.key, self.cls)
-
-
 class NameView(object):
-    """一条名字（成员路径 / 组件 / 链接目标）的双视图展示模型；不可变、纯计算。
+    """一条名字（整条路径）的双视图展示模型：原始字节 + UTF-8 解读 + GBK 解读。
 
-    - utf8 / gbk：整条路径分别按 UTF-8 / GBK 解释一次，解不出的片段用 render_bytes；
-    - cls：成员归类，取全部组件的最高优先级（UNKNOWN > DUAL > GBK > UTF8 > ASCII）；
-    - 空名字（b""）没有可渲染视图：utf8 = gbk = None。
+    - utf8 / gbk：整条路径分别按 UTF-8 / GBK 解码一次，非法字节呈现为 U+FFFD；
+    - cls：整条路径的分类（与写盘判定同源）；
+    - display：实际用于渲染的字节（整条 UNKNOWN 且 PAX 兜底成功时为 PAX 文本）。
     """
 
-    __slots__ = ("raw", "utf8", "gbk", "cls", "parts")
+    __slots__ = ("raw", "display", "utf8", "gbk", "cls")
 
-    def __init__(self, raw, parts):
+    def __init__(self, raw, pax_path=None):
         self.raw = raw
-        self.parts = tuple(parts)
-        if raw == b"":
-            self.utf8 = None
-            self.gbk = None
-        else:
-            self.utf8 = b"/".join(p.utf8.encode("utf-8") for p in parts).decode("utf-8")
-            self.gbk = b"/".join(p.gbk.encode("utf-8") for p in parts).decode("utf-8")
-        cls = ASCII
-        for part in self.parts:
-            if part.key is not None and CLASS_RANK.index(part.cls) < CLASS_RANK.index(cls):
-                cls = part.cls
+        display = raw
+        cls, _text = classify(raw)
+        if cls == UNKNOWN and pax_path is not None:
+            cand = clear_surrogates(pax_path) if has_surrogates(pax_path) else pax_path.encode("utf-8")
+            c2, _t2 = classify(cand)
+            if c2 != UNKNOWN:
+                display = cand
+                cls = c2
+        self.display = display
         self.cls = cls
-
-    @classmethod
-    def of(cls, raw, pax_path=None):
-        comps = split_components(raw)
-        parts = []
-        idx = 0
-        for seg in raw.split(b"/"):
-            if not seg:
-                parts.append(Part(None, ASCII, "", ""))
-                continue
-            comp = comps[idx]
-            pax_comp = pax_component(pax_path, idx, len(comps)) if pax_path else None
-            idx += 1
-            info = resolve_component(comp, pax_comp, None)
-            if info.source == "pax" and info.unicode is not None:
-                # PAX 兜底成功时，两种视图都以 PAX 解出的文本为准（name[] 是不可读的 '?' 占位）
-                u8 = info.unicode
-                gb = info.unicode
-            else:
-                u8 = try_decode(comp, "utf-8")
-                gb = try_decode(comp, "gbk")
-            parts.append(
-                Part(
-                    comp,
-                    info.cls,
-                    u8 if u8 is not None else render_bytes(comp),
-                    gb if gb is not None else render_bytes(comp),
-                    info.source,
-                )
-            )
-        return cls(raw, parts)
+        self.utf8 = render_view(display, "utf-8")
+        self.gbk = render_view(display, "gbk")
 
     def to_json(self):
         return {"rawHex": self.raw.hex(), "utf8": self.utf8, "gbk": self.gbk}
 
     def text_for(self, encoding):
         return self.gbk if encoding == "gbk" else self.utf8
-
-    @property
-    def sources(self):
-        return [p.source for p in self.parts if p.key is not None]
 
 
 class Name(object):
@@ -515,7 +465,7 @@ class Name(object):
 
     def view(self):
         if self._view is None:
-            self._view = NameView.of(self.raw, self.pax_path)
+            self._view = NameView(self.raw, self.pax_path)
         return self._view
 
     def to_json(self):
@@ -540,7 +490,7 @@ def count_members(names):
 # §4 路径安全
 # --------------------------------------------------------------------------
 def normalize_rel(name_bytes):
-    """折叠 '.' / '..' / 空组件；返回 (components, escaped_out_of_root)。"""
+    """折叠 '.' / '..' / 空段；返回 (路径段列表, escaped_out_of_root)。"""
     stack = []
     for comp in name_bytes.split(b"/"):
         if comp in (b"", b"."):
@@ -716,8 +666,8 @@ def _invalid(path, detail, hint="确认文件完整；本工具只支持 tar / t
     return ArcError("archive-invalid", "归档无效（%s）: %s" % (detail, path), hint)
 
 
-def scan_raw(path):
-    """从原始头还原 name[] 字节、链接目标与原始格式。"""
+def scan_raw(path, progress=None):
+    """从原始头还原 name[] 字节、链接目标与原始格式；progress 为可选进度回调。"""
     scan = RawScan()
     pending = {}
     long_name = None
@@ -735,6 +685,8 @@ def scan_raw(path):
                 header = f.read(512)
                 if len(header) < 512:
                     break
+                if progress is not None:
+                    progress.tick()
                 if header == b"\x00" * 512:
                     continue
                 if not _checksum_ok(header):
@@ -849,7 +801,7 @@ def iter_members(tf, scan=None):
             if key not in pax and isinstance(val, str):
                 pax[key] = raw_of(val)
         # PAX 名字是声明的 UTF-8 值（name[] 可能只是截断/ASCII 副本）。
-        # 只有 UNKNOWN 组件才回退到 PAX（决策文档 §4.2）。
+        # 只有整条名字为 UNKNOWN 才回退到 PAX（决策 v1.3 4.4）。
         name_raw = scan.names[i] if use_raw else raw_of(info.name)
         if pax.get("path") is not None and name_bytes_unreadable(name_raw):
             name_raw = pax["path"]
@@ -950,21 +902,20 @@ def fmt_bytes(n):
 # §6 名字转换（写盘判定）
 # --------------------------------------------------------------------------
 class Fallback(object):
-    """一条回退：某组件无法按目标编码表示，保持原始字节。"""
+    """一条回退：整条名字无法按目标编码表示，保持原始字节。"""
 
-    __slots__ = ("code", "component")
+    __slots__ = ("code",)
 
-    def __init__(self, code, component=None):
+    def __init__(self, code):
         self.code = code
-        self.component = component
 
     def __repr__(self):
-        return "Fallback(%s, %r)" % (self.code, self.component)
+        return "Fallback(%s)" % self.code
 
 
 FB_TEXT = {
-    FB_DUAL: "DUAL 未指定 --from-encoding，原样落盘",
-    FB_UNKNOWN: "UNKNOWN，原样落盘",
+    FB_DUAL: "整条路径判为 DUAL，未指定 --from-encoding，原样落盘",
+    FB_UNKNOWN: "整条路径既非合法 UTF-8 也非合法 GBK，原样落盘",
     FB_ENCODE: "目标编码无法表示，原样落盘",
     FB_SYMLINK: "符号链接目标无法转码，原样落盘",
 }
@@ -973,11 +924,11 @@ FB_TEXT = {
 class Converted(object):
     """一条名字的转换结果。target 为 None 表示规范化后坍缩为根（不可写）。"""
 
-    __slots__ = ("target", "infos", "fallbacks")
+    __slots__ = ("target", "info", "fallbacks")
 
-    def __init__(self, target, infos, fallbacks):
+    def __init__(self, target, info, fallbacks):
         self.target = target
-        self.infos = infos
+        self.info = info
         self.fallbacks = fallbacks
 
     @property
@@ -986,57 +937,46 @@ class Converted(object):
 
 
 class Converter(object):
-    """写盘判定的单一入口：逐组件解码 → 按目标编码重编码 → 透传原始字节。"""
+    """写盘判定的单一入口：整条路径一次判定 → 按目标编码重编码（决策 v1.3 4.3）。"""
 
     def __init__(self, name_encoding, from_encoding):
         self.name_encoding = name_encoding
         self.from_encoding = from_encoding
 
-    def _convert_component(self, comp, pax_comp):
-        info = resolve_component(comp, pax_comp, self.from_encoding)
-        data, fell = encode_component(info, self.name_encoding)
-        fb = None
-        if fell:
-            if info.cls == UNKNOWN or (info.source == "raw" and classify(info.raw)[0] == UNKNOWN):
-                fb = FB_UNKNOWN
-            elif info.cls == DUAL and info.unicode is None:
-                fb = FB_DUAL
-            else:
-                fb = FB_ENCODE
-        return info, data, fb
-
     def convert(self, name):
-        raw = name.raw
-        comps = split_components(raw)
-        n = len(comps)
-        outs = []
-        infos = []
-        fallbacks = []
-        for i, comp in enumerate(comps):
-            pax_comp = pax_component(name.pax_path, i, n) if name.pax_path else None
-            info, data, fb = self._convert_component(comp, pax_comp)
-            outs.append(data)
-            infos.append(info)
-            if fb is not None:
-                fallbacks.append(Fallback(fb, comp))
-        target, escaped = normalize_rel(b"/".join(outs))
-        return Converted(None if (escaped or not target) else b"/".join(target), infos, fallbacks)
+        """整条成员路径 → (target_bytes | None, NameInfo, Fallback | None)。"""
+        info = resolve_path(name.raw, name.pax_path, self.from_encoding)
+        return self._finish(name.raw, info)
+
+    def _finish(self, raw, info):
+        if info.cls == ASCII:
+            data, fb = raw, None
+        elif info.unicode is None:
+            data = raw
+            fb = FB_DUAL if info.cls == DUAL else FB_UNKNOWN
+        else:
+            try:
+                data, fb = encode_target(info.unicode, self.name_encoding), None
+            except UnicodeEncodeError:
+                data, fb = raw, FB_ENCODE
+        target, escaped = normalize_rel(data)
+        if escaped or not target:
+            return Converted(None, info, [] if fb is None else [Fallback(fb)])
+        return Converted(b"/".join(target), info, [] if fb is None else [Fallback(fb)])
 
     def convert_link(self, link_raw):
-        """符号链接的非绝对目标：逐组件转换（'' / '.' / '..' 保持原样）。返回 (bytes, [Fallback])。"""
+        """符号链接目标：绝对目标原样；相对目标整条判定与转换。返回 (bytes, Fallback | None)。"""
         if not link_raw or link_raw.startswith(b"/"):
-            return link_raw, []
-        parts = []
-        fallbacks = []
-        for part in link_raw.split(b"/"):
-            if part in (b"", b".", b".."):
-                parts.append(part)
-                continue
-            _info, data, fb = self._convert_component(part, None)
-            parts.append(data)
-            if fb is not None:
-                fallbacks.append(Fallback(FB_SYMLINK, part))
-        return b"/".join(parts), fallbacks
+            return link_raw, None
+        info = resolve_path(link_raw, None, self.from_encoding)
+        if info.cls == ASCII:
+            return link_raw, None
+        if info.unicode is None:
+            return link_raw, Fallback(FB_SYMLINK)
+        try:
+            return info.unicode.encode(self.name_encoding), None
+        except UnicodeEncodeError:
+            return link_raw, Fallback(FB_SYMLINK)
 
 
 class ConflictDecision(object):
@@ -1095,9 +1035,8 @@ class ConflictPlanner(object):
 
 
 def conflict_json(decision, name, rival):
-    """一个跳过/冲突条目的 JSON（4.7.1 名字对象 + targetHex + code/reason/conflictsWith）。"""
+    """一个跳过/冲突条目的 JSON（名字对象 + code/reason/conflictsWith）。"""
     item = name.to_json()
-    item["targetHex"] = decision.target.hex() if decision.target is not None else None
     item["code"] = decision.reason or "skipped"
     item["reason"] = _CONFLICT_TEXT.get(decision.reason, decision.reason or "")
     item["conflictsWith"] = rival.to_json() if rival is not None else None
@@ -1153,7 +1092,7 @@ class TreeWalker(object):
                 name = entry.name if isinstance(entry.name, bytes) else os.fsencode(entry.name)
                 crel = name if not rel else rel + b"/" + name
                 parent = rel
-                if self.excludes and _excluded(render_bytes(crel), self.excludes):
+                if self.excludes and _excluded(text_of(crel), self.excludes):
                     continue
                 st = entry.stat(follow_symlinks=False)
                 if stat.S_ISLNK(st.st_mode):
@@ -1181,7 +1120,7 @@ def _count_excluded(root_b, patterns):
         entries = list(os.scandir(root_b))
     except OSError:
         return 0
-    return sum(1 for e in entries if _excluded(render_bytes(os.fsencode(e.name)), patterns))
+    return sum(1 for e in entries if _excluded(text_of(os.fsencode(e.name)), patterns))
 
 
 def walk_tree(root_b, excludes):
@@ -1237,15 +1176,11 @@ SUGGEST_LABEL = {"gbk": "目标机器为 GBK", "utf-8": "目标机器为 UTF-8"}
 # §9 inspect
 # --------------------------------------------------------------------------
 def _issue_item(member, view):
-    """成员级 issue（4.7.1 名字对象 + cls/source）。"""
+    """成员级 issue（名字对象 + cls/source）。整条路径判定，source 只有 raw / pax。"""
     item = view.to_json()
     item["cls"] = view.cls
-    first = None
-    for part in view.parts:
-        if part.key is not None and part.cls == view.cls:
-            first = part.source
-            break
-    item["source"] = first or "raw"
+    info = resolve_path(member.name_raw, member.pax_path, None)
+    item["source"] = info.source
     return item
 
 
@@ -1253,7 +1188,7 @@ def collect_inspect(path, out):
     """inspect 的纯数据收集（扫描时显示进度）。"""
     if not os.path.isfile(path):
         raise ArcError("archive-not-found", "归档不存在: %s" % path, "检查路径是否正确，或使用绝对路径", status="none")
-    scan = scan_raw(path)
+    scan = scan_raw(path, progress=Progress(None, out, label="扫描中"))
     tf = open_archive(path)
     try:
         members = iter_members(tf, scan)
@@ -1343,7 +1278,7 @@ def report_inspect(out, data):
         return [it for it in data["issues"] if it["cls"] == cls]
 
     def render_issue(item):
-        r.name_block(label=cls_label(item["cls"]), raw=bytes.fromhex(item["rawHex"]), utf8=item["utf8"], gbk=item["gbk"])
+        r.name_block(raw=bytes.fromhex(item["rawHex"]), utf8=item["utf8"], gbk=item["gbk"])
 
     def render_unsafe(item):
         r.name_block(raw=bytes.fromhex(item["rawHex"]), utf8=item["utf8"], gbk=item["gbk"], extra=("    原因：   %s" % item["reason"],))
@@ -1381,8 +1316,8 @@ def cmd_inspect(args, out):
             result["error"] = "%d 个成员含不安全路径" % len(unsafe)
             result["hint"] = "该归档可能来自不可信来源；不要直接解压"
         else:
-            result["error"] = "存在 DUAL/UNKNOWN 名字组件，需人工确认"
-            result["hint"] = "extract 时这些组件将原样落盘；可用 --from-encoding 消解 DUAL"
+            result["error"] = "存在 DUAL/UNKNOWN 名字，需人工确认"
+            result["hint"] = "extract 时这些路径将原样落盘；可用 --from-encoding 消解 DUAL"
     if out.json_mode:
         out.emit_json(result)
     else:
@@ -1561,9 +1496,9 @@ def _write_one(entry, target, dest_b, link_to, converter, result):
             result.warnings.append(dict(name.to_json(), reason="file-attrs"))
         return "file"
     if m.kind == "symlink":
-        tgt, fallbacks = converter.convert_link(m.link_raw)
-        for fb in fallbacks:
-            result.fallbacks.append(dict(name.to_json(), code=fb.code, reason=FB_TEXT[fb.code], kind=fb.code))
+        tgt, fb = converter.convert_link(m.link_raw)
+        if fb is not None:
+            result.fallbacks.append(dict(name.to_json(), code=fb.code, reason=FB_TEXT[fb.code]))
         os.symlink(tgt, target)
         return "symlink"
     if m.kind == "hardlink":
@@ -1590,7 +1525,8 @@ def execute_extract(plan, dest, out, result, converter):
             created_dest = True
         except OSError as exc:
             raise ArcError("dest-unwritable", "无法创建目标目录 %s: %s" % (dest, exc), "检查路径与权限", status="not-written")
-    progress = Progress(len(plan.entries), out)
+    total_write = sum(1 for entry in plan.entries if entry.member.kind != "special")
+    progress = Progress(total_write, out)
     done = 0
     try:
         for kind in GENERIC_KINDS:
@@ -1601,7 +1537,7 @@ def execute_extract(plan, dest, out, result, converter):
                     break
                 if entry.member.kind != kind:
                     continue
-                result.processed = index + 1
+                result.processed += 1
                 if index in plan.skips:
                     continue  # 预判冲突：跳过并继续
                 target = os.path.join(dest_b, entry.conv.target)
@@ -1610,10 +1546,10 @@ def execute_extract(plan, dest, out, result, converter):
                         raise MemberAbort("unsafe-path", "目标路径中的上级目录是符号链接，拒绝写入以免逃出目标目录: %s" % entry.name.view().utf8)
                     got = _write_one(entry, target, dest_b, plan.link_to, converter, result)
                 except MemberSkip as exc:
-                    result.skipped.append(dict(entry.name.to_json(), targetHex=entry.conv.target.hex(), code=exc.code, reason=exc.message))
+                    result.skipped.append(dict(entry.name.to_json(), code=exc.code, reason=exc.message))
                     continue
                 except MemberAbort as exc:
-                    result.failed.append(dict(entry.name.to_json(), targetHex=entry.conv.target.hex(), code=exc.code, reason=exc.message))
+                    result.failed.append(dict(entry.name.to_json(), code=exc.code, reason=exc.message))
                     result.aborted = True
                     result.abort_reason = "%s: %s" % (exc.code, exc.message)
                     break
@@ -1629,10 +1565,8 @@ def execute_extract(plan, dest, out, result, converter):
                     break
                 if got == "dir":
                     dirs.append((target, entry.member))
-                if got in ("dir", "special"):
-                    result.processed = index + 1
                 if got == "special":
-                    result.skipped.append(dict(entry.name.to_json(), targetHex=entry.conv.target.hex(), code="special-file", reason="特殊文件（typeflag=%r）不解封" % entry.member.type))
+                    result.skipped.append(dict(entry.name.to_json(), code="special-file", reason="特殊文件（typeflag=%r）不解封" % entry.member.type))
                     continue
                 written += 1
                 done += 1
@@ -1643,7 +1577,7 @@ def execute_extract(plan, dest, out, result, converter):
                 os.chmod(target, m.mode & 0o7777)
                 os.utime(target, (m.mtime, m.mtime))
             except OSError:
-                result.warnings.append({"rawHex": os.fsencode(target[len(dest_b):]).hex(), "utf8": render_bytes(os.fsencode(target[len(dest_b):])), "gbk": render_bytes(os.fsencode(target[len(dest_b):])), "reason": "dir-attrs"})
+                result.warnings.append(dict(Name(os.fsencode(target[len(dest_b):])).to_json(), reason="dir-attrs"))
     except Exception:
         if created_dest and written == 0:
             shutil.rmtree(dest_b, ignore_errors=True)
@@ -1659,8 +1593,6 @@ def execute_extract(plan, dest, out, result, converter):
 
 def _entry_extra(item):
     extra = []
-    if item.get("targetHex"):
-        extra.append("    目标名：  %s" % render_bytes(bytes.fromhex(item["targetHex"])))
     code = item.get("code") or ""
     text = FB_TEXT.get(code)
     if text is None:
@@ -1680,6 +1612,15 @@ def _render_entry(r, item):
 
 def _enc_note(from_encoding):
     return "（--from-encoding %s）" % from_encoding if from_encoding else "（未指定 --from-encoding：DUAL/UNKNOWN 原样落盘）"
+
+
+def report_unknown_note(r, plan, from_encoding):
+    """--from-encoding 无法消解 UNKNOWN：显式提示，避免用户误以为参数已生效。"""
+    if not from_encoding:
+        return
+    unknown = [fb for fb in plan.fallbacks if fb.get("code") == FB_UNKNOWN]
+    if unknown:
+        r.line("  提示：%d 个 UNKNOWN 路径不受 --from-encoding 影响（整条路径既非合法 UTF-8 也非合法 GBK）" % len(unknown))
 
 
 def report_plan(r, plan, skipped_json):
@@ -1738,18 +1679,20 @@ def cmd_extract(args, out):
     name_encoding = check_encoding(args.name_encoding)
     from_encoding = check_encoding(args.from_encoding)
     require_posix("extract")
-    tf, members = reload_members(args)
-    try:
-        converter = Converter(name_encoding, from_encoding)
-        r = TextReport(out)
-        # 头部在扫描开始前输出（决策 4.3.1）；扫描期间只显示进度
+    r = TextReport(out)
+    converter = Converter(name_encoding, from_encoding)
+    # 头部在扫描开始前输出（决策 v1.3 4.9）
+    if not out.json_mode:
         if args.apply:
             r.line("解压（--apply）")
         else:
             r.line("解压计划（dry-run；加 --apply 才写盘）")
         r.kv("目标目录", args.dest)
         r.kv("目标编码", "%s%s" % (name_encoding, _enc_note(from_encoding)))
+    tf, members = reload_members(args)
+    try:
         plan = build_plan(members, os.fsencode(args.dest), converter, progress=Progress(len(members), out))
+        report_unknown_note(r, plan, from_encoding)
         if plan.unsafe:
             r.list_section("不安全路径", plan.unsafe, lambda item: _render_entry(r, item))
             raise ArcError(
@@ -1823,7 +1766,7 @@ def _pack_arc_name(rel, pax, from_encoding):
 
 
 def _entry_json(rel):
-    view = NameView.of(b"./" + rel)
+    view = NameView(b"./" + rel)
     return view.to_json()
 
 
@@ -1843,11 +1786,11 @@ def plan_pack(root_b, excludes, pax, from_encoding):
     if pax:
         for rel, abs_b, st, kind in plan.entries:
             if try_decode(rel, from_encoding) is None:
-                plan.errors.append((NameView.of(b"./" + rel), None))
+                plan.errors.append((NameView(b"./" + rel), None))
             if kind == "symlink":
                 tgt_b = os.readlink(abs_b)
                 if try_decode(tgt_b, from_encoding) is None:
-                    plan.errors.append((NameView.of(b"./" + rel), NameView.of(tgt_b)))
+                    plan.errors.append((NameView(b"./" + rel), NameView(tgt_b)))
     return plan
 
 
@@ -1864,7 +1807,7 @@ def report_pack(r, archive, plan, pax, applied):
         extra = ("    原因：    %s —— %s" % (item["code"], item["reason"]),)
         r.name_block(raw=bytes.fromhex(item["rawHex"]), utf8=item["utf8"], gbk=item["gbk"], extra=extra)
 
-    r.list_section("条目", plan.entries, lambda e: r.name_block(name=NameView.of(b"./" + e[0])))
+    r.list_section("条目", plan.entries, lambda e: r.name_block(name=NameView(b"./" + e[0])))
     r.list_section("跳过项", plan.skipped, render)
 
 
@@ -1886,7 +1829,7 @@ def execute_pack(archive, plan, pax, from_encoding):
                     except (ValueError, tarfile.TarError) as exc:
                         raise ArcError(
                             "name-too-long",
-                            "成员名无法写入归档（%s）: %s" % (exc, NameView.of(rel).utf8),
+                            "成员名无法写入归档（%s）: %s" % (exc, NameView(rel).utf8),
                             "缩短该路径，或先把目录移到更浅的位置",
                             status="not-written",
                         )
@@ -2008,20 +1951,16 @@ def plan_renames(items, to_encoding, from_encoding=None):
     与目标编码无法表示的项一律跳过并报告。
     """
     by_dir = {}
-    order = []
     for it in items:
-        if it.parent not in by_dir:
-            by_dir[it.parent] = []
-            order.append(it.parent)
-        by_dir[it.parent].append(it)
+        by_dir.setdefault(it.parent, []).append(it)
     decisions = []
-    for parent in order:
-        group = by_dir[parent]
+    for parent in sorted(by_dir):
+        group = sorted(by_dir[parent], key=lambda it: it.name.raw)
         old_names = set(it.name.raw for it in group)
         new_of = {}
         info_of = {}
         for it in group:
-            info = resolve_component(it.name.raw, None, from_encoding)
+            info = resolve_path(it.name.raw, None, from_encoding)
             info_of[it.name.raw] = info
             raw_new = _rename_target(info, to_encoding)
             if raw_new is not None:
@@ -2071,12 +2010,6 @@ def _rename_target(info, to_encoding):
         return None
 
 
-def scan_dir_tree(root_b, from_encoding):
-    """兼容包装（rename 用）：[DirItem]。"""
-    walker = TreeWalker(root_b, from_encoding=from_encoding)
-    return [DirItem(e.parent, e.name, walker.rename_kind(e), e.rel) for e in walker.entries()]
-
-
 def _fold(path, dir_map):
     """把路径按 dir_map（原路径 → 改名后路径）中最长的前缀替换。"""
     for old in sorted(dir_map, key=len, reverse=True):
@@ -2088,56 +2021,32 @@ def _fold(path, dir_map):
 def rename_moves(decisions):
     """把决策展开为实际文件系统移动（顺序即执行顺序），返回 [(src_rel, dst_rel, decision)]。
 
-    与 v1.1 一致：**目录按深度降序**先改名（子目录先改，父目录后改；父目录改名后
-    其下内容随之移动），随后文件/链接按已完成的目录改名折叠后的路径移动。
-    父目录被跳过的条目保持原地。
+    目录按深度降序改名（子目录先改、父目录后改）；文件/链接按已完成的目录改名折叠后的
+    路径移动。父目录被跳过的条目保持原地。
     """
     ordered = sorted(decisions, key=lambda d: (d.rel.count(b"/"), d.rel), reverse=True)
     dir_map = {}
+    skipped_dirs = [d.rel for d in decisions if d.op not in ("rename", "none") and d.kind == "dir"]
+    moves = []
     for d in ordered:
-        if d.op != "rename" or d.kind != "dir":
+        if d.op != "rename":
+            continue
+        if d.kind == "dir":
+            cut = d.rel.rfind(b"/")
+            parent = d.rel[:cut] if cut >= 0 else b""
+            moved_parent = _fold(parent, dir_map)
+            dst_rel = (moved_parent + b"/" if moved_parent else b"") + d.new_name
+            dir_map[d.rel] = dst_rel
+            if d.rel != dst_rel:
+                moves.append((d.rel, dst_rel, d))
+            continue
+        if any(d.rel.startswith(s_ + b"/") for s_ in skipped_dirs):
             continue
         cut = d.rel.rfind(b"/")
         parent = d.rel[:cut] if cut >= 0 else b""
+        src_rel = d.rel
         moved_parent = _fold(parent, dir_map)
-        if moved_parent:
-            dir_map[d.rel] = moved_parent + b"/" + d.new_name
-        else:
-            dir_map[d.rel] = d.new_name
-    skipped = []
-    for d in decisions:
-        if d.op not in ("rename", "none") and d.kind == "dir":
-            skipped.append(d.rel)
-    moves = []
-    for d in ordered:
-        if d.op != "rename" or d.kind != "dir":
-            continue
-        cut = d.rel.rfind(b"/")
-        if cut >= 0:
-            one_new = d.rel[: cut + 1] + d.new_name
-        else:
-            one_new = d.new_name
-        # 祖先前缀若已改名，源路径改用改名后的前缀？——目录按深度降序，祖先尚未改名
-        moves.append((d.rel, one_new, d))
-    for d in ordered:
-        if d.op != "rename" or d.kind == "dir":
-            continue
-        skip = False
-        for s_ in skipped:
-            if d.rel.startswith(s_ + b"/"):
-                skip = True
-                break
-        if skip:
-            continue
-        cut = d.rel.rfind(b"/")
-        if cut >= 0:
-            parent = d.rel[:cut]
-            src_rel = _fold(d.rel, dir_map)
-            moved_parent = _fold(parent, dir_map)
-            dst_rel = moved_parent + b"/" + d.new_name
-        else:
-            src_rel = d.rel
-            dst_rel = d.new_name
+        dst_rel = (moved_parent + b"/" if moved_parent else b"") + d.new_name
         if src_rel != dst_rel:
             moves.append((src_rel, dst_rel, d))
     return moves
@@ -2150,9 +2059,15 @@ def execute_renames(root_b, decisions):
     moves = rename_moves(decisions)
     for src_rel, dst_rel, d in moves:
         try:
-            if lstat_or_none(os.path.join(root_b, dst_rel)) is not None:
-                raise OSError(errno.EEXIST, "目标已存在")
-            os.rename(os.path.join(root_b, src_rel), os.path.join(root_b, dst_rel))
+            dst = os.path.join(root_b, dst_rel)
+            existing = lstat_or_none(dst)
+            if existing is not None:
+                # v1.1 容错：目标是一个空目录（同名但不同字节的目录项）时先删除再改名
+                if stat.S_ISDIR(existing.st_mode) and not os.listdir(dst):
+                    os.rmdir(dst)
+                else:
+                    raise OSError(errno.EEXIST, "目标已存在")
+            os.rename(os.path.join(root_b, src_rel), dst)
             renamed.append((src_rel, dst_rel))
         except OSError as exc:
             failed.append((d, exc))
@@ -2297,7 +2212,7 @@ def build_parser():
     pe.add_argument("archive", help="归档路径")
     pe.add_argument("--dest", required=True, help="解压目标目录")
     pe.add_argument("--name-encoding", required=True, help="目标编码：utf-8 或 gbk")
-    pe.add_argument("--from-encoding", default=None, help="DUAL 成员的源编码：utf-8 或 gbk（可选）")
+    pe.add_argument("--from-encoding", default=None, help="整条 DUAL 路径的源编码：utf-8 或 gbk（可选）")
 
     pp = sub.add_parser("pack", parents=[write], formatter_class=_HexFmt, help="打包目录（默认 dry-run；仅 POSIX）")
     pp.add_argument("dir", help="源目录")
@@ -2310,7 +2225,7 @@ def build_parser():
     pr = sub.add_parser("rename", parents=[write], formatter_class=_HexFmt, help="批量把目录内名字转码（默认 dry-run；仅 POSIX）")
     pr.add_argument("dir", help="目标目录")
     pr.add_argument("--to-encoding", required=True, help="目标编码：utf-8 或 gbk")
-    pr.add_argument("--from-encoding", default=None, help="DUAL 名字的源编码：utf-8 或 gbk（可选）")
+    pr.add_argument("--from-encoding", default=None, help="整条 DUAL 路径的源编码：utf-8 或 gbk（可选）")
     return p
 
 

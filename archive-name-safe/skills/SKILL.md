@@ -31,7 +31,8 @@ description: >-
 - 编码取值只有 `utf-8` / `gbk`（不接受 `ascii`、`gb18030`）。
 - `--json`：stdout 只输出一份 JSON（英文 camelCase key）；人眼信息走 stderr。错误 JSON 为 `{ok:false, error, exitCode, hint, status, code}`。
 - `--verbose` / `-v`：**已废弃**，接受但忽略（默认即全部列出）。
-- 名字一律以「双视图」展示：每条名字给出 `原始字节`（整条路径 hex）与 `UTF-8：`、`GBK：` 两种解释；解不出的字节用 `\xNN`。
+- `--from-encoding`：**整条 DUAL 路径的源编码**。`extract` 与 `rename` 行为一致；整条路径判为 DUAL 时按它解码后转成目标编码（必然成功），未给出时整条原样落盘。UNKNOWN 路径不受它影响。
+- 名字一律以「双视图」展示：每条名字给出 `原始字节`（整条路径 hex）与 `UTF-8：`、`GBK：` 两种**整条路径**的解读；非法字节显示为替换字符（U+FFFD），不做逐字节转义、不加提示语。
 
 ## 推荐工作流
 
@@ -48,6 +49,8 @@ description: >-
 | 1 | 错误或未完全成功：参数错、归档损坏/不存在、**不安全路径**、写盘失败、**中止**、**存在跳过项或失败项**、Windows 上的写盘类子命令 |
 | 2 | 执行成功，但存在**回退项**（DUAL/UNKNOWN 原样落盘、encode 失败回退），成员全部处理完毕 |
 
+> 修订（1.3.0）：**整路径判定**——编码判定、转码、回退、展示一律以整条成员路径为单位，不再按 `/` 拆分逐段判定（“压缩包里存什么就处理什么”）。一个成员名要么整条转码、要么整条原样，最多一条回退项。展示统一为「原始字节 + UTF-8 解读 + GBK 解读」，取消逐字节转义、分段标签与「目标名」行；`inspect` / `extract` 扫描阶段显示进度，`extract --apply` 进度跨五轮累计；`rename` 的 `--from-encoding` 正式生效。
+
 > 修订（1.2.0）：名字分布改为按成员统计；`inspect` 的 DUAL/UNKNOWN/不安全路径改为双视图块（一成员一块，全部列出）；`extract --apply` 过程只显示进度，逐条结果集中到结束后的清单；`rename` 改为紧凑式（原始字节 hex -> 新名文本）；`pack` 与其它子命令统一风格；JSON 名字字段改为 `rawHex`/`utf8`/`gbk`，建议命令改为 `suggestedCommands` 数组；`--verbose` 废弃。
 
 > 修订（1.1.0）：**跳过项**（目标已存在、转码后撞名、冲突/环、特殊文件）归入 exit 1——「有成员没有按计划完成」不算成功。中止（归档损坏、IO 错误、路径逃逸）同样 exit 1。区分是否中止请看 JSON 的 `aborted` 字段与 `[ABORT]` 报告块。
@@ -56,10 +59,10 @@ description: >-
 
 - **DUAL 极常见**：UTF-8 中文名有超过一半的字节能同时按 GBK 解出另一个结果（例如 UTF-8「测试文件」按 GBK 读成「娴嬭瘯鏂囦欢」）。`arc` 遇到 DUAL **不猜**，原样落盘并报告；要消解请显式给 `--from-encoding`。
 - **UNKNOWN**：既非合法 UTF-8 也非合法 GBK（通常是多次错误转码的产物），永远原样落盘，任何参数都救不回来。
-- **逐路径组件判定（写盘）**：`文档/报告.pdf` 的「文档」「报告.pdf」分别判定，一个 DUAL 的父目录不会连累子文件的转码结果。
+- **整路径判定（写盘与展示同源）**：一条成员名的全部字节作为一个整体判定编码——仅能被 UTF-8 解出 → 整条按 UTF-8 转码；仅能被 GBK 解出 → 整条按 GBK 转码；两种都成立且结果不同 → DUAL（无 `--from-encoding` 时整条原样）；都解不出 → UNKNOWN。
 - **按成员统计（展示）**：`inspect` 的名字分布按**成员**归类，每个成员归入唯一一类（优先级 UNKNOWN > DUAL > GBK > UTF-8 > ASCII），五类之和等于成员数。
 - **转码后撞名**：包里可能同时有 GBK 字节的「副本」和 UTF-8 字节的「副本」，转成同一编码后字节相同。`extract` / `rename` 统一按「保留先出现的那个，后续跳过并报告」处理，**不会覆盖、也不会因此中止**。
-- **PAX**：`inspect` 会报告原始格式；`extract` 主路径只看 name[] 字节，仅在某个组件为 UNKNOWN 时才用 PAX 的 `path` 兜底（`hdrcharset=BINARY` 也能正确还原）。
+- **PAX**：`inspect` 会报告原始格式；`extract` 主路径只看 name[] 字节，仅当**整条名字**为 UNKNOWN 时才用 PAX 的 `path` 兜底（`hdrcharset=BINARY` 也能正确还原）。
 
 ## 平台限制（重要）
 
@@ -112,5 +115,5 @@ Windows 上请用 WSL 运行写盘类子命令。在 WSL 中，**目标目录与
 
 ## 参考
 
-- `references/encoding-model.md`：候选集、DUAL/UNKNOWN、组件化、PAX 策略、bytes 路径基石。
+- `references/encoding-model.md`：候选集、DUAL/UNKNOWN、整路径判定、PAX 策略、渲染策略、bytes 路径基石。
 - `references/error-messages.md`：错误码、五要素报错模板、JSON 契约。

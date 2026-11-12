@@ -41,16 +41,16 @@
 
 `arc` 的做法是 **原样落盘 + 报告 + 退出码 2**，由用户用 `--from-encoding` 显式消解。
 
-## 4. 逐路径组件分类
+## 4. 整路径分类
 
-归档条目按 `/` 切分为组件，**每个组件独立分类**：
+归档条目的**整条名字字节**作为一个整体分类：
 
 - 一个 DUAL 的上级目录名不会让其下所有文件都被判为 DUAL；
 - `rename` 本来就只操作每个目录项的名字（basename）；
-- **写盘判定**按组件独立进行（上一段）；**统计与展示**按**成员**归类：每个成员归入唯一一类，优先级 UNKNOWN > DUAL > GBK > UTF-8 > ASCII，五类之和等于成员数（`distributionUnit: "member"`）。`. / ./` 根成员没有名字组件，归 ASCII 并计入成员数；
-- 组件编码为 `.` / `..` 且不在名字中时视为越界（拒绝），避免转码把成员名字推到目标目录之外。
+- **写盘判定、统计与展示都以整条成员路径为单位**：每个成员归入唯一一类（优先级 UNKNOWN > DUAL > GBK > UTF-8 > ASCII），五类之和等于成员数（`distributionUnit: "member"`）。`. / ./` 根成员按整条路径分类（ASCII）并计入成员数；
+- 名字规范化（`a/../b` 折叠）后逃逸目标目录的路径视为越界（拒绝），避免转码把成员名字推到目标目录之外。
 
-`inspect` 的 DUAL/UNKNOWN 明细按**成员**输出（一成员一块，含整条路径的 `rawHex` 与双视图），不再逐组件给 `component` 字段。
+`inspect` 的 DUAL/UNKNOWN 明细按**成员**输出（一成员一块，含整条路径的 `rawHex` 与双视图）。
 
 ## 5. 名字来源与 PAX
 
@@ -67,9 +67,9 @@
 
 ## 6. `--from-encoding` 的语义（仅 DUAL 兜底）
 
-- **只影响 DUAL 组件**：UTF-8/GBK 唯一解是确定性信息，不会被用户的假设覆盖。
+- **只影响整条判为 DUAL 的名字**：UTF-8/GBK 唯一解是确定性信息，不会被用户的假设覆盖；UNKNOWN 也不受影响。
 - 对 UNKNOWN 无效（值域只有 utf-8/gbk，而 UNKNOWN 就是这两个都解不出）。
-- 无该参数时 DUAL 组件原样落盘。
+- 无该参数时 DUAL 名字整条原样落盘。
 
 ## 7. bytes 路径：写盘能力的基石
 
@@ -85,7 +85,7 @@ POSIX 上 `os.open` / `os.rename` / `os.scandir` / `os.symlink` 用 bytes 路径
 
 ## 8. 目标编码失败时的回退
 
-组件能分类（UTF-8/GBK，或 DUAL 已由 `--from-encoding` 消解）但无法编码到目标编码时（例如 emoji 转 GBK），**回退为原始字节**并计入回退项（exit 2）。这保证「解压永远能完成」，且不损伤信息。
+整条名字能分类（UTF-8/GBK，或 DUAL 已由 `--from-encoding` 消解）但无法编码到目标编码时（例如 emoji 转 GBK），**整条回退为原始字节**并计入回退项（exit 2）。这保证「解压永远能完成」，且不损伤信息。
 
 ### 8.1 encode-failed 不是 UNKNOWN
 
@@ -107,7 +107,7 @@ POSIX 上 `os.open` / `os.rename` / `os.scandir` / `os.symlink` 用 bytes 路径
 
 名字的展示文本一律来自分类器的解码结果，而不是“按 UTF-8 解码再转义”：
 
-- 每个组件按分类结果渲染：ASCII 原样、UTF-8/GBK 用分类器解出的 Unicode、UNKNOWN 用 `\xNN`（小写逐字节）；
-- 同一成员同时给出 `UTF-8` 与 `GBK` 两种视图（整条路径各解一次，解不出的组件用 `\xNN`）；
+- 整条路径分别按 UTF-8 / GBK 各解码一次（`errors='replace'`），非法字节显示为替换字符（U+FFFD）；
+- 不出现逐字节转义（`\xNN`）、分段标签或「解不出」提示语；整条 UNKNOWN 且 PAX 兜底成功时，两种视图都采用 PAX 文本；
 - PAX 兜底成功时，两种视图都采用 PAX 解出的文本（name[] 只是不可读的占位）；
 - 输出统一 UTF-8（`reconfig_io`），与系统 locale 解耦。
