@@ -23,7 +23,7 @@ description: >-
 
 | 命令 | 作用 | 写盘 |
 |---|---|---|
-| `arc inspect <archive> [--json]` | 只读体检：格式、压缩、名字分布（按成员，ASCII/UTF-8/GBK/DUAL/UNKNOWN）、DUAL/UNKNOWN 明细、不安全路径、建议命令 | 否 |
+| `arc inspect <路径> [--json]` | 只读体检：**自动识别归档 / 目录**；格式、压缩、名字分布（按成员，ASCII/UTF-8/GBK/DUAL/UNKNOWN）、DUAL/UNKNOWN 明细、不安全路径、建议命令（归档→`arc extract`，目录→`arc rename`） | 否 |
 | `arc extract <archive> --dest <dir> --name-encoding <utf-8\|gbk> [--from-encoding <utf-8\|gbk>] [--apply]` | 按目标编码解压 | 仅 `--apply` |
 | `arc pack <dir> <archive> [--pax on\|off] [--from-encoding <enc>] [--exclude <pat>]... [--exclude-vcs] [--apply]` | 打包成 gzip tar | 仅 `--apply` |
 | `arc rename <dir> --to-encoding <utf-8\|gbk> [--from-encoding <enc>] [--apply]` | 目录内名字批量转码 | 仅 `--apply` |
@@ -48,6 +48,8 @@ description: >-
 | 0 | 全部干净（或已按计划执行完，无回退/跳过项） |
 | 1 | 错误或未完全成功：参数错、归档损坏/不存在、**不安全路径**、写盘失败、**中止**、**存在跳过项或失败项**、Windows 上的写盘类子命令 |
 | 2 | 执行成功，但存在**回退项**（DUAL/UNKNOWN 原样落盘、encode 失败回退），成员全部处理完毕 |
+
+> 修订（1.4.0）：**同一流程，不同来源**——`extract` / `rename` / `pack` / `inspect`（归档 / 目录两种来源）共用同一个流程（加载 → 判定 → 报表 → 执行 → 报表）、同一套报表与统计口径，来源差异只由适配器表达。统一两阶段进度：`加载中 N/T`（始终两遍：先计数得分母，再正式遍历）→ `处理中 N/M`（仅执行期），任何规模在 TTY 下都显示，`--json` 与非 TTY 不显示。四类事件互斥归类：处理 / **无需处理**（rename 中编码已是目标编码）/ **跳过项**（冲突、目标已存在、特殊文件、链接目标问题）/ **回退项**（DUAL 未给 `--from-encoding`、UNKNOWN、encode-failed、符号链接目标——整条原样保留**且照常写盘**）/ 失败项。`rename` 输出重写为与 `extract` 逐字一致的格式，删除紧凑式 `hex -> 文本` 行。
 
 > 修订（1.3.0）：**整路径判定**——编码判定、转码、回退、展示一律以整条成员路径为单位，不再按 `/` 拆分逐段判定（“压缩包里存什么就处理什么”）。一个成员名要么整条转码、要么整条原样，最多一条回退项。展示统一为「原始字节 + UTF-8 解读 + GBK 解读」，取消逐字节转义、分段标签与「目标名」行；`inspect` / `extract` 扫描阶段显示进度，`extract --apply` 进度跨五轮累计；`rename` 的 `--from-encoding` 正式生效。
 
@@ -96,12 +98,12 @@ Windows 上请用 WSL 运行写盘类子命令。在 WSL 中，**目标目录与
 
 ## Gotchas
 
-- 大包（GB 级）：`extract` 用流式复制，不整读进内存；`inspect` 会遍历头部统计大小，超大包请耐心等待（成员数 > 1000 且 stderr 为 TTY 时显示单行进度）。
+- 大包（GB 级）：`extract` 用流式复制，不整读进内存；`inspect` 会遍历头部统计大小，超大包请耐心等待。所有子命令在 stderr 为 TTY 时都显示 `加载中 N/T` / `处理中 N/M` 两阶段进度（v1.4 取消「成员数 > 1000 才显示」的限制）。
 - 符号链接：相对目标随同名规则转码；绝对目标原样保留（指向包外）。`extract` 不允许写入目标目录之外：成员名自带 `..`、或目标路径的上级目录是符号链接时，都会直接报错。
 - 以 `tar -czf .` 打包的归档带有 `./` 根成员，`arc` 会把它当作解压根的 no-op 跳过。
 - 硬链接：延迟到最后按映射表恢复，目标先于/后于链接成员都正确。
-- `extract` / `rename` 遇到「目标名已被占用」、「两个名字改成同一个名字」或「互相改名」的环时一律**跳过并继续**（exit 1），不做临时名中转、不覆盖；`rename` 跳过的是整棵子树。
-- `extract` 的**中止**只发生在环境级故障：成员内容流损坏、IO 错误/权限/磁盘满、目标路径的上级目录是符号链接。此时报告会输出 `[ABORT]` 块（中断位置 / 已处理 / 未处理 / 原因），JSON 含 `aborted: true`。
+- `extract` / `rename` 遇到「目标名已被占用」、「两个名字改成同一个名字」或「互相改名」的环时一律列入**跳过项并继续**（exit 1），不做临时名中转、不覆盖；`rename` 跳过的是整棵子树。
+- `extract` 的**中止**只发生在环境级故障：成员内容流损坏、IO 错误/权限/磁盘满、目标路径的上级目录是符号链接。此时报告会输出 `[ABORT]` 块（中断位置 / 已处理 / 未处理 / 原因），JSON 中 `failed` 非空、退出码 1。
 - `--apply` 的完成报告会逐条列出失败项、跳过项、回退项，并带**原始字节 hex**，便于定位。
 - `pack --exclude` 用 `fnmatch` 语义：`*` **跨** `/`（`*.log` 能排除所有子目录里的 `.log`）；命中目录直接跳过整棵子树。`--exclude-vcs` 等于排除 `.git .svn .hg .bzr`。
 - 输出编码：`arc.py` 启动时把 stdout/stderr 设为 UTF-8 + `backslashreplace`，在 GBK 终端打印特殊字符名也不会崩溃。

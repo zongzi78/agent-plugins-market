@@ -30,6 +30,8 @@
 | `from-encoding-required` | 1 | `pack --pax on` 未给 `--from-encoding` | 指明源名字节编码 |
 | `link-target-missing` | 1 | 硬链接目标不在归档中 | 归档可能不完整 |
 | `dir-not-found` | 1 | `pack` / `rename` 的目录参数不存在 | 检查路径 |
+| `path-not-found` | 1 | `inspect` 的路径既不是归档文件也不是目录 | 请确认路径是归档文件或目录 |
+| `inspect-readonly` | 1 | 对 inspect 操作调用执行阶段（内部约束） | — |
 | `dest-unwritable` | 1 | 无法创建 `--dest` | 检查路径与权限 |
 | `io-error` | 1 | 列目录 / 读写文件失败 | 检查权限 |
 | `interrupted` | 130 | Ctrl+C | 未完成的写盘内容请人工检查（`status=partial`） |
@@ -51,16 +53,27 @@
 |---|---|
 | `extract` 撞名 / 目标已存在 / 目录位置被占 / 硬链接目标缺失或被跳过 | `skipped[]`（`duplicate-target` / `target-exists` / `not-a-directory` / `link-target-*`） |
 | `extract` 跳过特殊文件（FIFO 等） | `skipped[]`（`special-file`） |
-| `rename` 的冲突 / 环 / 无法消解 / 已到位 | `skipped[]`（`skip-conflict` / `skip-cycle` / `skip-unresolved` / `skip-encode`） |
+| `rename` 的冲突 / 环 / 目标已存在 | `skipped[]`（`duplicate-target` / `cycle` / `target-exists`） |
 | 目录 / 文件属性设置失败 | `warnings[]` |
 
 跳过项与失败项的名字一律使用名字对象 `{rawHex, utf8, gbk}`（`rawHex` 为整条路径字节）；撞名项另带 `conflictsWith`（同为名字对象）。
+
+**v1.4 事件归类（四类互斥 + 失败项，`EVENT_TEXT` 为唯一文案来源）**：
+
+| 类别 | 块标题 | 事件码 |
+|---|---|---|
+| 跳过项 | `跳过项（N 个）` | `duplicate-target` / `target-exists` / `cycle` / `special-file` / `link-target-missing` / `link-target-skipped` / `not-a-directory` |
+| 回退项 | `回退项（N 个）` | `dual-unresolved` / `unknown` / `encode-failed` / `symlink-target` |
+| 无需处理 | `无需处理（N 个）` | 无码（rename 中编码已是目标编码） |
+| 失败项 | `失败项（N 个）` | `unsafe-path` / `collect-file-failed` / `io-error` |
+
+回退项与跳过项的区别：回退项**整条原样保留且照常写盘 / 改名**，只是名字没有转码；跳过项**不执行任何动作**。
 
 ## 3c. 中止（exit 1）
 
 仅用于环境级故障：成员内容流损坏、IO 错误 / 权限 / 磁盘满、目标路径上级目录是符号链接。
 
-文本模式输出 `[ABORT]` 块：中断位置、已处理数、未处理数、原因、状态；JSON 增加 `aborted: true`、`processed`、`remaining`、`abortReason`。
+文本模式输出 `[ABORT]` 块：中断位置、已处理数、未处理数、原因、状态；JSON 中 `failed[]` 非空且退出码 1（v1.4 不再输出 `aborted/processed/remaining` 字段，改由 `failed` / `counts` 表达）。
 
 ## 4. JSON 契约
 
@@ -70,7 +83,7 @@
 ```
 
 - 决策文档 §7.1 规定的键 `ok/error/exitCode/hint` 始终保持；`status`、`code` 为向后兼容的扩展键。
-- 成功时 `ok: true`，各子命令输出各自的清单字段（key 为英文 camelCase，例如 `distributionUnit`、`distribution`、`issues`、`unsafe`、`suggestedCommands`、`fallback`、`skipped`、`failed`、`renamed`）。
+- 成功时 `ok: true`，各子命令输出各自的清单字段（key 为英文 camelCase）。v1.4 起统一为 `fallback[]`、`skipped[]`、`unchanged[]`、`failed[]`（元素结构一致：名字对象 + `code` + `reason`，冲突项另带 `conflictsWith`）；`counts` 汇总计数。`inspect` 增加 `source`（`archive` / `directory`）与 `path`。
 - **名字对象**：凡出现名字的清单项一律为 `{"rawHex": "...", "utf8": "...", "gbk": "..."}`（不再使用 `path` 字段）；`utf8`/`gbk` 为整条路径按该编码解码的结果，非法字节为替换字符 `U+FFFD`。
 - 原始字节一律用**小写十六进制、无分隔**字符串（`rawHex`）。
 - `--json` 时 stdout 只有一份 JSON；人眼信息与进度走 stderr。

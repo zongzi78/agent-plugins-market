@@ -4,21 +4,20 @@
 
 单文件、仅标准库、Python 3.9+。面向人的文本一律中文；JSON 键为英文 camelCase。
 
-模块地图（按分区顺序）：
-  §1 常量        版本、编码取值、五分类与归类优先级
-  §2 输出层      reconfig_io / render_view / Out / Progress / TextReport（报表基元）
-  §3 名字层      classify / NameInfo / resolve_path / NameView / Name / count_members
-  §4 路径安全    normalize_rel / safe_relpath / is_root_member / walk_path_is_plain
-  §5 归档读取    detect_compression / scan_raw / open_archive / Member / iter_members / TarWriter
-  §6 名字转换    Converter / Converted / Fallback；ConflictPlanner / ConflictDecision
-  §7 遍历        TreeWalker / WalkEntry
-  §8 建议命令    suggest_commands
-  §9 inspect     collect_inspect / report_inspect / cmd_inspect
-  §10 extract    ExtractPlan / RunResult / build_plan / execute_extract / report_plan / report_run / cmd_extract
-  §11 pack       PackPlan / plan_pack / execute_pack / report_pack / cmd_pack
-  §12 rename     DirItem / RenameDecision / plan_renames / execute_renames / cmd_rename
-  §13 CLI        build_parser / HANDLERS / main
-  §14 错误       ArcError / PlatformUnsupported / MemberSkip / MemberAbort / finalize
+模块地图（按分区顺序，arc 1.4.0「同一流程，不同来源」）：
+  §1 常量        版本、编码取值、五分类；事件类别、事件码与唯一文案表 EVENT_TEXT
+  §2 输出层      Out / Progress / TextReport（唯一报表层）/ TextReport.event_block
+  §3 名字层      classify / NameInfo / resolve_path / NameView / Name
+  §4 路径安全    normalize_rel / safe_relpath / unsafe_reason / is_root_member / walk_path_is_plain
+  §5 来源适配    Entry / Source / ArchiveSource / DirSource（唯一变化点）
+                归档实现细节：detect_compression / scan_raw / open_archive / Member / TarWriter
+  §6 转换        Converter / Converted / Fallback / ConflictPlanner / ConflictDecision
+  §7 事件        Event / EventBag
+  §8 流程        Flow.run —— 加载 → 判定 → 报表 → 执行 → 报表（唯一流程）
+  §9 操作        ExtractOp / RenameOp / PackOp（只负责目标名怎么算、怎么执行）
+  §10 inspect    InspectOp（只读；来源自动识别；复用 Flow）
+  §11 CLI        cmd_* 只做参数校验 + 组装 Source 与 Operation + Flow.run
+  §12 错误       ArcError / PlatformUnsupported / MemberSkip / MemberAbort / finalize
 """
 import argparse
 import errno
@@ -33,32 +32,80 @@ import tarfile
 # --------------------------------------------------------------------------
 # §1 常量
 # --------------------------------------------------------------------------
-ARC_VERSION = "1.3.0"
+ARC_VERSION = "1.4.0"
 NAME_ENCODINGS = ("utf-8", "gbk")
 _CHUNK = 1024 * 1024
 
 ASCII, UTF8, GBK, DUAL, UNKNOWN = "ascii", "utf8", "gbk", "dual", "unknown"
-# 成员归类优先级（决策 v1.2 D-5）：越靠前越优先
+# 条目归类优先级（决策 v1.2 D-5）：越靠前越优先
 CLASS_RANK = (UNKNOWN, DUAL, GBK, UTF8, ASCII)
 CLASS_ORDER = (ASCII, UTF8, GBK, DUAL, UNKNOWN)  # 展示顺序（分布表固定五行）
 _CLS_LABEL = {ASCII: "ASCII", UTF8: "UTF-8", GBK: "GBK", DUAL: "DUAL", UNKNOWN: "UNKNOWN"}
 
-# 回退项代码（extract）
+KIND_ORDER = ("dir", "file", "symlink", "hardlink", "special")  # extract 写盘轮次
+
+# 事件类别（决策 v1.4 4.6：四类互斥 + 失败项）
+CAT_PROCESS = "process"      # 处理：将执行 / 已执行动作
+CAT_UNCHANGED = "unchanged"  # 无需处理：动作没有实际变化
+CAT_SKIP = "skip"            # 跳过项：因冲突或规则不处理
+CAT_FALLBACK = "fallback"    # 回退项：整条原样保留，并记录原因
+CAT_FAIL = "fail"            # 失败项：执行动作时发生错误
+
+CATEGORIES = (CAT_PROCESS, CAT_UNCHANGED, CAT_SKIP, CAT_FALLBACK, CAT_FAIL)
+
+# 事件码（冲突 / 规则）
+E_DUPLICATE = "duplicate-target"
+E_EXISTS = "target-exists"
+E_CYCLE = "cycle"
+E_SPECIAL = "special-file"
+E_LINK_MISSING = "link-target-missing"
+E_LINK_SKIPPED = "link-target-skipped"
+E_NOT_DIR = "not-a-directory"
+# 事件码（回退）
 FB_DUAL = "dual-unresolved"
 FB_UNKNOWN = "unknown"
 FB_ENCODE = "encode-failed"
 FB_SYMLINK = "symlink-target"
+# 事件码（失败 / 不安全）
+E_UNSAFE = "unsafe-path"
+E_COLLECT_FAILED = "collect-file-failed"
+E_IO = "io-error"
+
+# 唯一文案表（决策 v1.4 P-1：同一事件在任何子命令中的文本逐字一致）
+EVENT_TEXT = {
+    (CAT_SKIP, E_DUPLICATE): "与另一条目转码后同名（保留先出现者）",
+    (CAT_SKIP, E_EXISTS): "目标位置已存在同名项，不覆盖",
+    (CAT_SKIP, E_CYCLE): "与另一条目互为目标（环），不改名",
+    (CAT_SKIP, E_SPECIAL): "特殊文件（FIFO/设备等），不解封",
+    (CAT_SKIP, E_LINK_MISSING): "硬链接目标不在归档中",
+    (CAT_SKIP, E_LINK_SKIPPED): "硬链接目标未解出（已被跳过）",
+    (CAT_SKIP, E_NOT_DIR): "目标位置已被非目录占用",
+    (CAT_FALLBACK, FB_DUAL): "判为 DUAL 且未指定 --from-encoding，原样保留",
+    (CAT_FALLBACK, FB_UNKNOWN): "既非合法 UTF-8 也非合法 GBK，原样保留",
+    (CAT_FALLBACK, FB_ENCODE): "目标编码无法表示，原样保留",
+    (CAT_FALLBACK, FB_SYMLINK): "符号链接目标无法按目标编码表示，原样保留",
+    (CAT_FAIL, E_UNSAFE): "路径逃出根目录（父目录引用 / 绝对路径 / 规范化后越界）",
+    (CAT_FAIL, E_COLLECT_FAILED): "无法读取归档成员内容",
+    (CAT_FAIL, E_IO): "执行 IO 操作失败",
+}
+
+CAT_TITLES = {
+    CAT_SKIP: "跳过项",
+    CAT_FALLBACK: "回退项",
+    CAT_UNCHANGED: "无需处理",
+    CAT_FAIL: "失败项",
+}
+
+VCS_PATTERNS = (".git", ".svn", ".hg", ".bzr")
 
 OP_WRITE = "write"
 OP_SKIP_DUPLICATE = "skip-duplicate-target"
 OP_SKIP_EXISTS = "skip-exists"
 OP_SKIP_CYCLE = "skip-cycle"
 
-GENERIC_KINDS = ("dir", "file", "symlink", "hardlink", "special")  # extract 五轮写盘顺序
-
 
 # --------------------------------------------------------------------------
-# §14 错误（定义靠前，后续分区直接使用）
+# §12 错误（定义靠前，后续分区直接使用）
 # --------------------------------------------------------------------------
 class ArcError(Exception):
     """面向用户的错误：发生了什么 / 在哪里 / 为什么 / 怎么办 / 是否已写盘。"""
@@ -118,6 +165,15 @@ def finalize(result, code, written):
     return result
 
 
+def exit_code(failed=(), skipped=(), fallback=(), aborted=False):
+    """退出码策略（决策 v1.4 4.10）：0 干净 / 1 错误·中止·失败·跳过 / 2 仅回退。"""
+    if aborted or failed or skipped:
+        return 1
+    if fallback:
+        return 2
+    return 0
+
+
 # --------------------------------------------------------------------------
 # §2 输出层
 # --------------------------------------------------------------------------
@@ -153,6 +209,25 @@ def err_text(value):
 
 def hexs(raw):
     return raw.hex()
+
+
+def view_text(text):
+    """视图文本：整条解码结果原样输出（非法字节已由 render_view 替换为 U+FFFD）。"""
+    return "" if text is None else text
+
+
+def cls_label(cls):
+    """名字块首行的分类标签（ASCII / UTF-8 / GBK / DUAL / UNKNOWN）。"""
+    return _CLS_LABEL.get(cls, cls)
+
+
+def fmt_bytes(n):
+    val = float(n)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if val < 1024 or unit == "TB":
+            return ("%d %s" % (n, unit)) if unit == "B" else ("%.1f %s" % (val, unit))
+        val /= 1024.0
+    return "%d B" % n
 
 
 class Out(object):
@@ -207,13 +282,15 @@ def _isatty(stream):
 class Progress(object):
     """stderr 单行原地刷新的进度；仅 TTY、非 JSON 时启用。
 
-    total=None 表示分母未知（扫描阶段），只显示计数；有分母时进度单调递增。
+    决策 v1.4 4.4：所有子命令统一「加载中 N/T」->「处理中 N/M」两个阶段。
+    有分母时按 1% 节流并保证末次刷新；分母未知时按 tick() 计数（兼容保留）。
+    取消 v1.2/v1.3 的「成员数 > 1000 才显示」限制：分母已知，任何规模都能给出真进度。
     """
 
     def __init__(self, total, out, enabled=True, label="处理中"):
         self.total = total
         self.label = label
-        self.enabled = enabled and not out.json_mode and _isatty(sys.stderr) and (total is None or total > 1000)
+        self.enabled = enabled and not out.json_mode and _isatty(sys.stderr)
         self._last = 0
         self._dirty = False
 
@@ -243,13 +320,11 @@ class Progress(object):
         if self.enabled and self._dirty:
             sys.stderr.write("\n")
             sys.stderr.flush()
+            self._dirty = False
 
 
 class TextReport(object):
-    """所有人眼报表的统一基元：标题 / 键值 / 汇总 / 名字块 / 列表段 / 中止块。
-
-    D-12：dry-run 与 apply、四个子命令共用同一套格式函数。
-    """
+    """所有人眼报表的唯一基元（决策 v1.4 4.1：不按子命令分叉）。"""
 
     def __init__(self, out):
         self.out = out
@@ -263,23 +338,17 @@ class TextReport(object):
         self.out.info(title)
 
     def kv(self, label, value):
-        """'  标签      值'：标签左对齐到当前块内最长标签宽度 + 2 空格。"""
+        """'  标签      值'：标签左对齐固定 8 列 + 值。"""
         self.out.info("  %-8s%s" % (label, value))
 
     def summary(self, title, rows):
-        """汇总块：标题行 + 若干 kv 行。"""
+        """汇总块：标题行 + 若干 kv 行（rows 为 (标签, 值)）。"""
         self.out.info(title)
         for label, value in rows:
             self.kv(label, value)
 
     def name_block(self, extra=(), name=None, raw=None, utf8=None, gbk=None):
-        """名字双视图块（决策 v1.3 4.5）：
-
-              原始字节：<hex>
-                UTF-8：  <整条路径按 UTF-8 解码>
-                GBK：    <整条路径按 GBK 解码>
-            <extra 行，按原样输出>
-        """
+        """名字双视图块（决策 v1.3 4.5）：原始字节 + UTF-8 + GBK + extra 行。"""
         if name is not None:
             view = name.view() if isinstance(name, Name) else name
             raw, utf8, gbk = view.raw, view.utf8, view.gbk
@@ -299,6 +368,32 @@ class TextReport(object):
         for item in items:
             render(item)
 
+    def event_block(self, category, events):
+        """统一事件块（决策 v1.4 4.1 / 4.6）：跳过项 / 回退项 / 无需处理 / 失败项。
+
+        空段落不输出；每条 = 名字块 + 原因行（码 + 唯一文案 + 自由文本）；冲突另附撞名对象。
+        """
+        self.list_section(CAT_TITLES[category], events, self.render_event)
+
+    def event_reason(self, event):
+        code = event.code or ""
+        text = EVENT_TEXT.get((event.category, code), "")
+        reason = "    原因：    %s" % code
+        if text:
+            reason += " —— " + text
+        if event.detail:
+            reason += "（%s）" % event.detail
+        return reason
+
+    def render_event(self, event):
+        view = _as_view(event.name)
+        self.name_block(raw=view.raw, utf8=view.utf8, gbk=view.gbk, extra=(self.event_reason(event),))
+        if event.conflict_with is not None:
+            rview = _as_view(event.conflict_with)
+            self.out.info("    撞名对象：%s" % rview.raw.hex())
+            self.out.info("      UTF-8：  %s" % view_text(rview.utf8))
+            self.out.info("      GBK：    %s" % view_text(rview.gbk))
+
     def abort_block(self, processed, total, written, reason):
         """中止块（决策 v1.2 4.6）：中断的运行绝不能看起来像已完成。"""
         self.out.info("")
@@ -309,19 +404,67 @@ class TextReport(object):
         self.out.info("  原因        %s" % reason)
         self.out.info("  状态        %s" % ("部分已写盘（目标目录不完整）" if written else "未写盘"))
 
+    def plan_header(self, title, rows):
+        """头部：标题 + kv（模式 / 目标目录或归档 / 目标编码）。"""
+        self.line(title)
+        for label, value in rows:
+            self.kv(label, value)
 
-def cls_label(cls):
-    """名字块首行的分类标签（ASCII / UTF-8 / GBK / DUAL / UNKNOWN）。"""
-    return _CLS_LABEL.get(cls, cls)
+    def run_footer(self, title, rows):
+        """完成块：标题 + kv。"""
+        self.line("")
+        self.line(title)
+        for label, value in rows:
+            self.kv(label, value)
+    # ---- inspect（两个来源共用同一套渲染）----
+    def inspect(self, data):
+        if data["memberCount"] == 0:
+            self.line("来源：%s" % data["path"])
+            self.kv("条目数", "0")
+            self.line("")
+            self.line("空来源（没有任何条目）：无需处理")
+            return
+        self.line("来源：%s" % data["path"])
+        self.kv("压缩", data["compression"])
+        self.kv("条目数", "%d" % data["memberCount"])
+        self.kv("总大小", fmt_bytes(data["uncompressedSize"]))
+        self.kv("格式", _FMT_LABEL.get(data["format"], data["format"]))
+        self.kv("链接", "符号链接 %d，硬链接 %d" % (data["links"]["symlink"], data["links"]["hardlink"]))
+        self.kv("特殊文件", "%d" % data["specialFiles"])
+        self.heading("名字分布（按成员）")
+        total = data["memberCount"] or 1
+        for key in CLASS_ORDER:
+            n = data["distribution"][key]
+            self.line("  %-10s %6d 个成员  (%5.1f%%)" % (_CLS_LABEL[key], n, 100.0 * n / total))
+        for cls, title, tail in (
+            (DUAL, "DUAL 成员", "extract/rename 时原样保留，可用 --from-encoding 消解"),
+            (UNKNOWN, "UNKNOWN 成员", "extract/rename 时原样保留"),
+        ):
+            items = [i for i in data["issues"] if i.get("cls") == cls]
+            if not items:
+                continue
+            self.heading("%s（%d 个；%s）" % (title, len(items), tail))
+            for item in items:
+                self.name_block(raw=bytes.fromhex(item["rawHex"]), utf8=item["utf8"], gbk=item["gbk"])
+        if data["unsafe"]:
+            self.heading("不安全路径（%d 个）" % len(data["unsafe"]))
+            for item in data["unsafe"]:
+                self.name_block(raw=bytes.fromhex(item["rawHex"]), utf8=item["utf8"], gbk=item["gbk"], extra=("    原因：    %s" % item["reason"],))
+        if data["suggestedCommands"]:
+            self.heading("建议")
+            for cmd in data["suggestedCommands"]:
+                self.line("  %s：%s" % (SUGGEST_LABEL[cmd["target"]], cmd["command"]))
+            for note in data.get("suggestNotes", []):
+                self.line("  %s" % note)
 
 
-def view_text(text):
-    """视图文本：整条解码结果原样输出（非法字节已由 render_view 替换为 U+FFFD）。"""
-    return "" if text is None else text
+def _as_view(name):
+    view = name.view() if isinstance(name, Name) else name
+    return view
 
 
 # --------------------------------------------------------------------------
-# §3 名字层
+# §3 名字层（来源无关：归档成员名与目录项名都是原始字节）
 # --------------------------------------------------------------------------
 def try_decode(raw, enc):
     try:
@@ -384,7 +527,7 @@ def check_encoding(name):
 
 
 def clear_surrogates(text):
-    """surrogateescape 文本 → 原始字节。"""
+    """surrogateescape 文本 -> 原始字节。"""
     return text.encode("utf-8", "surrogateescape")
 
 
@@ -421,12 +564,7 @@ def resolve_path(raw, pax_path=None, from_encoding=None):
 
 
 class NameView(object):
-    """一条名字（整条路径）的双视图展示模型：原始字节 + UTF-8 解读 + GBK 解读。
-
-    - utf8 / gbk：整条路径分别按 UTF-8 / GBK 解码一次，非法字节呈现为 U+FFFD；
-    - cls：整条路径的分类（与写盘判定同源）；
-    - display：实际用于渲染的字节（整条 UNKNOWN 且 PAX 兜底成功时为 PAX 文本）。
-    """
+    """一条名字（整条路径）的双视图展示模型：原始字节 + UTF-8 解读 + GBK 解读。"""
 
     __slots__ = ("raw", "display", "utf8", "gbk", "cls")
 
@@ -471,15 +609,28 @@ class Name(object):
     def to_json(self):
         return self.view().to_json()
 
+    @property
+    def parent(self):
+        cut = self.raw.rfind(b"/")
+        return self.raw[:cut] if cut >= 0 else b""
+
+    @property
+    def basename(self):
+        cut = self.raw.rfind(b"/")
+        return self.raw[cut + 1:]
+
     def __eq__(self, other):
         return isinstance(other, Name) and self.raw == other.raw and self.pax_path == other.pax_path
 
     def __hash__(self):
         return hash((self.raw, self.pax_path))
 
+    def __repr__(self):
+        return "Name(%r)" % (self.raw,)
+
 
 def count_members(names):
-    """成员口径的名字分布（决策 v1.2 D-5）：每个成员归入唯一一类。"""
+    """条目口径的名字分布（决策 v1.2 D-5）：每个条目归入唯一一类。"""
     dist = dict((k, 0) for k in CLASS_ORDER)
     for name in names:
         dist[name.view().cls] += 1
@@ -532,6 +683,23 @@ def safe_relpath(name_bytes):
     return True, None
 
 
+def unsafe_reason(name_bytes):
+    """不安全路径的唯一判定（决策 v1.4 4.5）：None = 安全。
+
+    两来源共用：归档成员（绝对路径 / 父目录引用）与目录项（正常情况下永不触发）。
+    """
+    if not name_bytes:
+        return "empty"
+    if is_root_member(name_bytes):
+        return None
+    if name_bytes.startswith(b"/"):
+        return "absolute"
+    _, escaped = normalize_rel(name_bytes)
+    if escaped:
+        return "parent-directory"
+    return None
+
+
 def lstat_or_none(path):
     try:
         return os.lstat(path)
@@ -572,8 +740,15 @@ def require_posix(subcmd):
         raise PlatformUnsupported(subcmd)
 
 
+def join_b(base_b, rel_b):
+    """bytes 路径拼接（不用 os.path.join：Windows 会按 UTF-8 解码 bytes 组件）。"""
+    if not rel_b:
+        return base_b
+    return base_b.rstrip(b"/") + b"/" + rel_b
+
+
 # --------------------------------------------------------------------------
-# §5 归档读取
+# §5 来源适配（唯一的变化点）：归档实现细节
 # --------------------------------------------------------------------------
 def detect_compression(path):
     with open(path, "rb") as f:
@@ -667,7 +842,7 @@ def _invalid(path, detail, hint="确认文件完整；本工具只支持 tar / t
 
 
 def scan_raw(path, progress=None):
-    """从原始头还原 name[] 字节、链接目标与原始格式；progress 为可选进度回调。"""
+    """从原始头还原 name[] 字节、链接目标与原始格式；progress 为可选进度对象。"""
     scan = RawScan()
     pending = {}
     long_name = None
@@ -889,17 +1064,233 @@ class TarWriter(object):
         self.close()
 
 
-def fmt_bytes(n):
-    val = float(n)
-    for unit in ("B", "KB", "MB", "GB", "TB"):
-        if val < 1024 or unit == "TB":
-            return ("%d %s" % (n, unit)) if unit == "B" else ("%.1f %s" % (val, unit))
-        val /= 1024.0
-    return "%d B" % n
+class Entry(object):
+    """来源无关的条目模型（决策 v1.4 5.3）：归档成员与目录项共用。"""
+
+    __slots__ = ("name", "kind", "size", "mode", "mtime", "link_raw", "handle")
+
+    def __init__(self, name, kind, size=0, mode=0, mtime=0, link_raw=b"", handle=None):
+        self.name = name
+        self.kind = kind
+        self.size = size
+        self.mode = mode
+        self.mtime = mtime
+        self.link_raw = link_raw
+        self.handle = handle
+
+    @property
+    def raw(self):
+        return self.name.raw
+
+    def __repr__(self):
+        return "Entry(%r, %s)" % (self.name.raw, self.kind)
+
+
+class Source(object):
+    """条目提供者（决策 v1.4 4.2）：唯一的变化点。
+
+    count() 与 iter_entries() 必须给出同一组条目（始终两遍，决策 3.2）。
+    """
+
+    label = "source"
+
+    def count(self, progress=None):
+        raise NotImplementedError
+
+    def iter_entries(self, progress=None):
+        raise NotImplementedError
+
+    def summary(self):
+        raise NotImplementedError
+
+    def close(self):
+        pass
+
+
+class ArchiveSource(Source):
+    """归档来源：成员枚举、原始名字节、成员内容读取（决策 v1.4 4.2）。"""
+
+    label = "archive"
+
+    def __init__(self, path):
+        self.path = path
+        if not os.path.isfile(path):
+            raise ArcError("archive-not-found", "归档不存在: %s" % path, "检查路径是否正确，或使用绝对路径", status="none")
+        self.scan = scan_raw(path)
+        self.tf = open_archive(path)
+        try:
+            self.members = iter_members(self.tf, self.scan)
+        except (tarfile.TarError, EOFError, OSError, UnicodeError) as exc:
+            self.tf.close()
+            raise ArcError(
+                "archive-invalid",
+                "归档成员完整性校验失败（%s）: %s" % (type(exc).__name__, path),
+                "该归档可能已截断；请重新获取，或先用 `arc inspect` 检查",
+                status="not-written",
+            )
+        except Exception:
+            self.tf.close()
+            raise
+        # 空归档：inspect 视为「空来源（无需处理）」，extract 由 Operation 层拒绝（决策 v1.3 / v1.4）
+        self.empty = not self.members
+        self._entries = [
+            Entry(m.name, m.kind, m.size, m.mode, m.mtime, m.link_raw, m)
+            for m in self.members
+            if not is_root_member(m.name_raw)
+        ]
+        self._precheck()
+
+    def _precheck(self):
+        """读取预检（决策 v1.4 D-5）：成员内容读不出来时整体失败，绝不假装完成。"""
+        for entry in self._entries:
+            if entry.kind != "file":
+                continue
+            try:
+                src = self.tf.extractfile(entry.handle.info)
+                if src is None:
+                    raise EOFError("成员内容为空")
+            except (tarfile.TarError, EOFError, OSError, UnicodeError) as exc:
+                raise ArcError(
+                    "archive-invalid",
+                    "归档成员完整性校验失败（%s）: %s" % (type(exc).__name__, self.path),
+                    "该归档可能已截断；请重新获取，或先用 `arc inspect` 检查",
+                    status="not-written",
+                )
+
+    def count(self, progress=None):
+        if progress is not None:
+            for i in range(1, len(self._entries) + 1):
+                progress.update(i)
+        return len(self._entries)
+
+    def iter_entries(self, progress=None):
+        total = len(self._entries)
+        for i, entry in enumerate(self._entries):
+            if progress is not None:
+                progress.update(i + 1)
+            yield entry
+
+    def read(self, entry):
+        """成员内容读取（仅 file）。"""
+        return self.tf.extractfile(entry.handle.info)
+
+    def close(self):
+        self.tf.close()
+
+    def summary(self):
+        links = {"symlink": 0, "hardlink": 0}
+        special = 0
+        total = 0
+        for entry in self._entries:
+            total += entry.size
+            if entry.kind == "symlink":
+                links["symlink"] += 1
+            elif entry.kind == "hardlink":
+                links["hardlink"] += 1
+            elif entry.kind == "special":
+                special += 1
+        return {
+            "source": "archive",
+            "label": self.path,
+            "format": self.scan.format,
+            "compression": detect_compression(self.path),
+            "entryCount": len(self._entries),
+            "size": total,
+            "links": links,
+            "special": special,
+        }
+
+
+def _walk(root_b, excludes=None):
+    """目录树遍历（栈式，兄弟按原始字节升序，父先于子）：产出 (rel, abs, st, kind, scandir_entry)。
+
+    决策 v1.4 4.2：不跨出根目录、不跟随符号链接（follow_symlinks=False）、不跟随链接成环。
+    """
+    stack = [(b"", root_b)]
+    while stack:
+        rel, cur = stack.pop()
+        try:
+            entries = list(os.scandir(cur))
+        except OSError as exc:
+            raise ArcError("io-error", "无法列出目录 %s: %s" % (err_text(cur), exc), "检查目录权限")
+        entries.sort(key=lambda e: e.name)
+        subdirs = []
+        for item in entries:
+            name = item.name if isinstance(item.name, bytes) else os.fsencode(item.name)
+            crel = name if not rel else rel + b"/" + name
+            if excludes and _excluded(text_of(crel), excludes):
+                continue
+            st = item.stat(follow_symlinks=False)
+            if stat.S_ISLNK(st.st_mode):
+                kind = "symlink"
+            elif stat.S_ISDIR(st.st_mode):
+                kind = "dir"
+            elif stat.S_ISREG(st.st_mode):
+                kind = "file"
+            else:
+                kind = "special"
+            yield crel, item.path, st, kind
+            if kind == "dir":
+                subdirs.append((crel, item.path))
+        for item in reversed(subdirs):
+            stack.append(item)
+
+
+class DirSource(Source):
+    """目录来源：遍历目录树、原始名字节、条目不跨出根目录（决策 v1.4 4.2）。"""
+
+    label = "directory"
+
+    def __init__(self, root, excludes=None):
+        self.root = root
+        self.root_b = os.fsencode(root)
+        self.excludes = list(excludes or [])
+        if not os.path.isdir(self.root_b):
+            raise ArcError("dir-not-found", "目录不存在: %s" % root, "检查路径是否正确", status="none")
+
+    def count(self, progress=None):
+        n = 0
+        for _rel, _abs, _st, _kind in _walk(self.root_b, self.excludes):
+            n += 1
+            if progress is not None:
+                progress.update(n)
+        return n
+
+    def iter_entries(self, progress=None):
+        for i, (rel, _abs, st, kind) in enumerate(_walk(self.root_b, self.excludes)):
+            if progress is not None:
+                progress.update(i + 1)
+            yield Entry(Name(rel), kind, st.st_size, stat.S_IMODE(st.st_mode), st.st_mtime, b"", st)
+
+    def close(self):
+        pass
+
+    def summary(self):
+        links = {"symlink": 0, "hardlink": 0}
+        special = 0
+        total = 0
+        n = 0
+        for _rel, _abs, st, kind in _walk(self.root_b, self.excludes):
+            n += 1
+            total += st.st_size
+            if kind == "symlink":
+                links["symlink"] += 1
+            elif kind == "special":
+                special += 1
+        return {
+            "source": "directory",
+            "label": self.root,
+            "format": "-",
+            "compression": "-",
+            "entryCount": n,
+            "size": total,
+            "links": links,
+            "special": special,
+        }
 
 
 # --------------------------------------------------------------------------
-# §6 名字转换（写盘判定）
+# §6 名字转换（写盘判定）与冲突计划
 # --------------------------------------------------------------------------
 class Fallback(object):
     """一条回退：整条名字无法按目标编码表示，保持原始字节。"""
@@ -911,14 +1302,6 @@ class Fallback(object):
 
     def __repr__(self):
         return "Fallback(%s)" % self.code
-
-
-FB_TEXT = {
-    FB_DUAL: "整条路径判为 DUAL，未指定 --from-encoding，原样落盘",
-    FB_UNKNOWN: "整条路径既非合法 UTF-8 也非合法 GBK，原样落盘",
-    FB_ENCODE: "目标编码无法表示，原样落盘",
-    FB_SYMLINK: "符号链接目标无法转码，原样落盘",
-}
 
 
 class Converted(object):
@@ -937,14 +1320,14 @@ class Converted(object):
 
 
 class Converter(object):
-    """写盘判定的单一入口：整条路径一次判定 → 按目标编码重编码（决策 v1.3 4.3）。"""
+    """写盘判定的单一入口：整条路径一次判定 -> 按目标编码重编码（决策 v1.3 4.3）。"""
 
     def __init__(self, name_encoding, from_encoding):
         self.name_encoding = name_encoding
         self.from_encoding = from_encoding
 
     def convert(self, name):
-        """整条成员路径 → (target_bytes | None, NameInfo, Fallback | None)。"""
+        """整条成员路径 -> Converted(target_bytes | None, NameInfo, [Fallback])。"""
         info = resolve_path(name.raw, name.pax_path, self.from_encoding)
         return self._finish(name.raw, info)
 
@@ -964,6 +1347,14 @@ class Converter(object):
             return Converted(None, info, [] if fb is None else [Fallback(fb)])
         return Converted(b"/".join(target), info, [] if fb is None else [Fallback(fb)])
 
+    def target_for(self, name):
+        """目标名字字节（rename 用：同一转码规则）。返回 (bytes | None, Fallback | None)。"""
+        conv = self.convert(name)
+        fb = conv.fallbacks[0] if conv.fallbacks else None
+        if conv.target is None:
+            return None, fb
+        return conv.target, fb
+
     def convert_link(self, link_raw):
         """符号链接目标：绝对目标原样；相对目标整条判定与转换。返回 (bytes, Fallback | None)。"""
         if not link_raw or link_raw.startswith(b"/"):
@@ -980,7 +1371,7 @@ class Converter(object):
 
 
 class ConflictDecision(object):
-    """冲突判定的结果；to_json 负责产出 4.7.1 名字对象 + 冲突字段。"""
+    """冲突判定的结果。"""
 
     __slots__ = ("key", "target", "op", "reason", "conflicts_with")
 
@@ -995,18 +1386,11 @@ class ConflictDecision(object):
         return "ConflictDecision(%r, %s)" % (self.key, self.op)
 
 
-_CONFLICT_TEXT = {
-    "duplicate-target": "与本包内另一成员转码后同名",
-    "target-exists": "目标目录中已有同名项",
-    "cycle": "与另一条目互为目标（环）",
-}
-
-
 class ConflictPlanner(object):
     """extract 与 rename 共用的冲突计划器（决策文档 §5.4）。
 
     entries: [{"key", "target"(None=本批不写), "exists", "cycle"(可选), "cycleWith"(可选)}]
-    两个源坍缩到同一目标时保留第一个（归档/目录顺序稳定），其余跳过。
+    两个源坍缩到同一目标时保留第一个（来源顺序稳定），其余跳过。
     """
 
     def plan(self, entries):
@@ -1020,33 +1404,21 @@ class ConflictPlanner(object):
             key = entry["key"]
             target = entry["target"]
             if target is None:
-                decisions.append(ConflictDecision(key, None, OP_WRITE))
+                if entry.get("exists"):
+                    decisions.append(ConflictDecision(key, None, OP_SKIP_EXISTS, E_EXISTS))
+                else:
+                    decisions.append(ConflictDecision(key, None, OP_WRITE))
                 continue
             rivals = [k for k in targets.get(target, []) if k != key]
             if rivals and rivals[0] < key:
-                decisions.append(ConflictDecision(key, target, OP_SKIP_DUPLICATE, "duplicate-target", rivals[0]))
+                decisions.append(ConflictDecision(key, target, OP_SKIP_DUPLICATE, E_DUPLICATE, rivals[0]))
             elif entry.get("cycle"):
-                decisions.append(ConflictDecision(key, target, OP_SKIP_CYCLE, "cycle", entry.get("cycleWith")))
+                decisions.append(ConflictDecision(key, target, OP_SKIP_CYCLE, E_CYCLE, entry.get("cycleWith")))
             elif entry.get("exists"):
-                decisions.append(ConflictDecision(key, target, OP_SKIP_EXISTS, "target-exists"))
+                decisions.append(ConflictDecision(key, target, OP_SKIP_EXISTS, E_EXISTS))
             else:
                 decisions.append(ConflictDecision(key, target, OP_WRITE))
         return decisions
-
-
-def conflict_json(decision, name, rival):
-    """一个跳过/冲突条目的 JSON（名字对象 + code/reason/conflictsWith）。"""
-    item = name.to_json()
-    item["code"] = decision.reason or "skipped"
-    item["reason"] = _CONFLICT_TEXT.get(decision.reason, decision.reason or "")
-    item["conflictsWith"] = rival.to_json() if rival is not None else None
-    return item
-
-
-# --------------------------------------------------------------------------
-# §7 目录遍历（pack 与 rename 共用）
-# --------------------------------------------------------------------------
-VCS_PATTERNS = (".git", ".svn", ".hg", ".bzr")
 
 
 def _excluded(rel_display, patterns):
@@ -1054,62 +1426,6 @@ def _excluded(rel_display, patterns):
         if fnmatch.fnmatchcase(rel_display, pat):
             return True
     return False
-
-
-class WalkEntry(object):
-    __slots__ = ("rel", "abs", "st", "kind", "name", "parent")
-
-    def __init__(self, rel, abs_path, st, kind, parent):
-        self.rel = rel
-        self.abs = abs_path
-        self.st = st
-        self.kind = kind
-        self.name = Name(rel)
-        self.parent = parent
-
-    def __repr__(self):
-        return "WalkEntry(%r, %s)" % (self.rel, self.kind)
-
-
-class TreeWalker(object):
-    """一次遍历产出 pack 与 rename 所需的数据（栈式遍历，兄弟按字节名排序）。"""
-
-    def __init__(self, root_b, excludes=None, from_encoding=None):
-        self.root_b = root_b
-        self.excludes = list(excludes or [])
-        self.from_encoding = from_encoding
-
-    def entries(self):
-        stack = [(b"", self.root_b)]
-        while stack:
-            rel, cur = stack.pop()
-            try:
-                entries = list(os.scandir(cur))
-            except OSError as exc:
-                raise ArcError("io-error", "无法列出目录 %s: %s" % (err_text(cur), exc), "检查目录权限")
-            entries.sort(key=lambda e: e.name)
-            for entry in entries:
-                name = entry.name if isinstance(entry.name, bytes) else os.fsencode(entry.name)
-                crel = name if not rel else rel + b"/" + name
-                parent = rel
-                if self.excludes and _excluded(text_of(crel), self.excludes):
-                    continue
-                st = entry.stat(follow_symlinks=False)
-                if stat.S_ISLNK(st.st_mode):
-                    kind = "symlink"
-                elif stat.S_ISDIR(st.st_mode):
-                    kind = "dir"
-                elif stat.S_ISREG(st.st_mode):
-                    kind = "file"
-                else:
-                    kind = "special"
-                yield WalkEntry(crel, entry.path, st, kind, parent)
-                if kind == "dir":
-                    stack.append((crel, entry.path))
-
-    def rename_kind(self, entry):
-        """rename 侧的 kind 词汇：link / dir / file。"""
-        return "link" if entry.kind == "symlink" else entry.kind
 
 
 def _count_excluded(root_b, patterns):
@@ -1123,640 +1439,930 @@ def _count_excluded(root_b, patterns):
     return sum(1 for e in entries if _excluded(text_of(os.fsencode(e.name)), patterns))
 
 
-def walk_tree(root_b, excludes):
-    """兼容包装：[(rel, abs, st, kind)]。"""
-    return [(e.rel, e.abs, e.st, e.kind) for e in TreeWalker(root_b, excludes).entries()]
-
-
 # --------------------------------------------------------------------------
-# §8 建议命令
+# §7 事件（类别 + 码 + 名字 + 自由文本 + 撞名对象）
 # --------------------------------------------------------------------------
-def _extract_cmd(archive, target, src=None):
-    cmd = "arc extract %s --dest ./out --name-encoding %s" % (archive, target)
-    if src is not None:
-        cmd += " --from-encoding %s" % src
-    return cmd
+class Event(object):
+    """一个条目级事件（决策 v1.4 4.1 / 5.3）。文案由报表层按 (category, code) 查 EVENT_TEXT。"""
 
+    __slots__ = ("category", "code", "name", "detail", "conflict_with")
 
-def suggest_commands(archive, dist):
-    """按 4.2.6 与 J-2 产出建议命令 (commands, notes)。规则优先级：1 > 2 > 3 > 4。"""
-    notes = []
-    if dist[DUAL] == 0:  # 规则 1：无 DUAL，不需要源编码
-        return [
-            {"target": "gbk", "command": _extract_cmd(archive, "gbk")},
-            {"target": "utf-8", "command": _extract_cmd(archive, "utf-8")},
-        ], notes
-    u8 = dist[UTF8]
-    gb = dist[GBK]
-    if u8 != gb:  # 规则 2：数量不等，取多者
-        src = "utf-8" if u8 > gb else "gbk"
-        return [
-            {"target": "gbk", "command": _extract_cmd(archive, "gbk", src)},
-            {"target": "utf-8", "command": _extract_cmd(archive, "utf-8", src)},
-        ], notes
-    if u8 > 0:  # 规则 3：相等且都 > 0，两种源都列出
-        cmds = []
-        for src in ("utf-8", "gbk"):
-            for target in ("gbk", "utf-8"):
-                cmds.append({"target": target, "command": _extract_cmd(archive, target, src) + "  # 按包内实际源编码选择"})
-        notes.append("DUAL 数量 > 0 且 UTF-8 与 GBK 数量相等，无法确定源编码，两种都列出")
-        return cmds, notes
-    # 规则 4：相等且都为 0
-    notes.append("若包内源编码为 GBK，请把 --from-encoding 改为 gbk")
-    return [
-        {"target": "gbk", "command": _extract_cmd(archive, "gbk", "utf-8")},
-        {"target": "utf-8", "command": _extract_cmd(archive, "utf-8", "utf-8")},
-    ], notes
-
-
-SUGGEST_LABEL = {"gbk": "目标机器为 GBK", "utf-8": "目标机器为 UTF-8"}
-
-
-# --------------------------------------------------------------------------
-# §9 inspect
-# --------------------------------------------------------------------------
-def _issue_item(member, view):
-    """成员级 issue（名字对象 + cls/source）。整条路径判定，source 只有 raw / pax。"""
-    item = view.to_json()
-    item["cls"] = view.cls
-    info = resolve_path(member.name_raw, member.pax_path, None)
-    item["source"] = info.source
-    return item
-
-
-def collect_inspect(path, out):
-    """inspect 的纯数据收集（扫描时显示进度）。"""
-    if not os.path.isfile(path):
-        raise ArcError("archive-not-found", "归档不存在: %s" % path, "检查路径是否正确，或使用绝对路径", status="none")
-    scan = scan_raw(path, progress=Progress(None, out, label="扫描中"))
-    tf = open_archive(path)
-    try:
-        members = iter_members(tf, scan)
-    finally:
-        tf.close()
-    compression = detect_compression(path)
-    if not members:
-        return {
-            "archive": path,
-            "format": scan.format,
-            "compression": compression,
-            "memberCount": 0,
-            "uncompressedSize": 0,
-            "links": {"symlink": 0, "hardlink": 0},
-            "specialFiles": 0,
-            "distributionUnit": "member",
-            "distribution": dict((k, 0) for k in CLASS_ORDER),
-            "issues": [],
-            "unsafe": [],
-            "suggestedCommands": [],
-            "suggestNotes": [],
-        }
-    links = {"symlink": 0, "hardlink": 0}
-    special = 0
-    total_size = 0
-    dist = dict((k, 0) for k in CLASS_ORDER)
-    issues = []
-    unsafe = []
-    prog = Progress(len(members), out)
-    for i, m in enumerate(members):
-        prog.update(i + 1)
-        total_size += m.size
-        if m.kind == "symlink":
-            links["symlink"] += 1
-        elif m.kind == "hardlink":
-            links["hardlink"] += 1
-        elif m.kind == "special":
-            special += 1
-        ok, reason = safe_relpath(m.name_raw)
-        view = m.name.view()
-        if not ok:
-            item = view.to_json()
-            item["reason"] = reason
-            unsafe.append(item)
-        dist[view.cls] += 1
-        if view.cls in (DUAL, UNKNOWN):
-            issues.append(_issue_item(m, view))
-    prog.done()
-    commands, notes = suggest_commands(path, dist)
-    return {
-        "archive": path,
-        "format": scan.format,
-        "compression": compression,
-        "memberCount": len(members),
-        "uncompressedSize": total_size,
-        "links": links,
-        "specialFiles": special,
-        "distributionUnit": "member",
-        "distribution": dist,
-        "issues": issues,
-        "unsafe": unsafe,
-        "suggestedCommands": commands,
-        "suggestNotes": notes,
-    }
-
-
-_FMT_LABEL = {"gnu": "GNU（无 PAX）", "pax": "PAX", "ustar": "ustar", "unknown": "未知"}
-
-
-def report_inspect(out, data):
-    r = TextReport(out)
-    r.line("归档：%s" % data["archive"])
-    r.kv("压缩", data["compression"])
-    r.kv("成员数", "%d" % data["memberCount"])
-    r.kv("解压后", fmt_bytes(data["uncompressedSize"]))
-    r.kv("格式", _FMT_LABEL.get(data["format"], data["format"]))
-    r.kv("链接", "符号链接 %d，硬链接 %d" % (data["links"]["symlink"], data["links"]["hardlink"]))
-    r.kv("特殊文件", "%d" % data["specialFiles"])
-    r.heading("名字分布（按成员）")
-
-    total = data["memberCount"] or 1
-    for key in CLASS_ORDER:
-        n = data["distribution"][key]
-        r.line("  %-10s %6d 个成员  (%5.1f%%)" % (_CLS_LABEL[key], n, 100.0 * n / total))
-
-    def _by(cls):
-        return [it for it in data["issues"] if it["cls"] == cls]
-
-    def render_issue(item):
-        r.name_block(raw=bytes.fromhex(item["rawHex"]), utf8=item["utf8"], gbk=item["gbk"])
-
-    def render_unsafe(item):
-        r.name_block(raw=bytes.fromhex(item["rawHex"]), utf8=item["utf8"], gbk=item["gbk"], extra=("    原因：   %s" % item["reason"],))
-
-    for cls, title in ((UNKNOWN, "UNKNOWN 成员（%d 个；extract 时原样落盘）"), (DUAL, "DUAL 成员（%d 个；extract 时原样落盘，可用 --from-encoding 消解）")):
-        items = _by(cls)
-        if not items:
-            continue
-        r.heading(title % len(items))
-        for item in items:
-            render_issue(item)
-    unsafe = data["unsafe"]
-    if unsafe:
-        r.heading("不安全路径（%d 个）" % len(unsafe))
-        for item in unsafe:
-            render_unsafe(item)
-    if data["suggestedCommands"]:
-        r.heading("建议")
-        for cmd in data["suggestedCommands"]:
-            r.line("  %s：%s" % (SUGGEST_LABEL[cmd["target"]], cmd["command"]))
-        for note in data["suggestNotes"]:
-            r.line("  %s" % note)
-
-
-def cmd_inspect(args, out):
-    data = collect_inspect(args.archive, out)
-    dist = data["distribution"]
-    unsafe = data["unsafe"]
-    code = 1 if unsafe else (2 if (dist[DUAL] or dist[UNKNOWN]) else 0)
-    result = dict((k, v) for k, v in data.items() if k != "suggestNotes")
-    finalize(result, code, written=False)
-    if code:
-        result["status"] = "none"
-        if unsafe:
-            result["error"] = "%d 个成员含不安全路径" % len(unsafe)
-            result["hint"] = "该归档可能来自不可信来源；不要直接解压"
-        else:
-            result["error"] = "存在 DUAL/UNKNOWN 名字，需人工确认"
-            result["hint"] = "extract 时这些路径将原样落盘；可用 --from-encoding 消解 DUAL"
-    if out.json_mode:
-        out.emit_json(result)
-    else:
-        if not data["memberCount"]:
-            out.info("归档：%s" % args.archive)
-            out.info("  成员数    0")
-            out.info("")
-            out.info("空归档（没有任何成员）：无需处理")
-        else:
-            report_inspect(out, data)
-    return code
-
-
-# --------------------------------------------------------------------------
-# §10 extract
-# --------------------------------------------------------------------------
-class PlannedEntry(object):
-    __slots__ = ("member", "name", "conv")
-
-    def __init__(self, member, name, conv):
-        self.member = member
+    def __init__(self, category, code, name, detail="", conflict_with=None):
+        self.category = category
+        self.code = code
         self.name = name
-        self.conv = conv
+        self.detail = detail
+        self.conflict_with = conflict_with
+
+    def to_json(self):
+        item = self.name.to_json() if isinstance(self.name, Name) else dict(self.name)
+        item["code"] = self.code
+        text = EVENT_TEXT.get((self.category, self.code), "")
+        item["reason"] = text if not self.detail else (text + "（%s）" % self.detail)
+        rival = self.conflict_with
+        if rival is not None:
+            item["conflictsWith"] = rival.to_json() if isinstance(rival, Name) else dict(rival)
+        else:
+            item["conflictsWith"] = None
+        return item
+
+    def __repr__(self):
+        return "Event(%s/%s, %r)" % (self.category, self.code, self.name)
 
 
-class ExtractPlan(object):
-    """extract 的计划层：纯数据 + 冲突预判，dry-run 与 apply 共用。"""
-
-    def __init__(self):
-        self.entries = []
-        self.unsafe = []
-        self.skips = {}
-        self.fallbacks = []
-        self.counts = {"members": 0, "files": 0, "dirs": 0, "links": 0}
-        self.distribution = dict((k, 0) for k in CLASS_ORDER)
-        self.link_to = {}
-
-    def exit_code(self, result):
-        failed = result.failed if result is not None else []
-        skipped = list(self.skips.values()) + (result.skipped if result is not None else [])
-        fallback = list(self.fallbacks) + (result.fallbacks if result is not None else [])
-        return exit_code(failed, skipped, fallback, result.aborted if result is not None else False)
-
-
-class RunResult(object):
-    __slots__ = ("written", "failed", "skipped", "fallbacks", "aborted", "processed", "remaining", "abort_reason", "warnings")
+class EventBag(object):
+    """按来源顺序保序收集事件，并按类别计数。"""
 
     def __init__(self):
+        self.events = []
+
+    def add(self, event):
+        self.events.append(event)
+        return event
+
+    def of(self, category):
+        return [e for e in self.events if e.category == category]
+
+    def has(self, category, code=None):
+        for e in self.events:
+            if e.category == category and (code is None or e.code == code):
+                return True
+        return False
+
+    def counts(self):
+        return dict((c, len(self.of(c))) for c in CATEGORIES)
+
+
+# --------------------------------------------------------------------------
+# §8 流程（模板方法）：加载 -> 判定 -> 报表 -> 执行 -> 报表
+# --------------------------------------------------------------------------
+class Outcome(object):
+    """一次 Flow 运行的结果：事件、计数、退出码、JSON 数据。"""
+
+    __slots__ = ("events", "exec_events", "counts", "code", "data", "written", "aborted", "abort_reason", "warnings")
+
+    def __init__(self):
+        self.events = EventBag()
+        self.exec_events = EventBag()
+        self.counts = {}
+        self.code = 0
+        self.data = {}
         self.written = 0
-        self.failed = []
-        self.skipped = []
-        self.fallbacks = []
         self.aborted = False
-        self.processed = 0
-        self.remaining = 0
         self.abort_reason = None
         self.warnings = []
 
-
-def exit_code(failed, skipped, fallback, aborted=False):
-    """退出码策略（R-06）：0 干净 / 1 错误/中止/失败/跳过 / 2 仅回退。"""
-    if aborted or failed or skipped:
-        return 1
-    if fallback:
-        return 2
-    return 0
+    def all_events(self):
+        return list(self.events.events) + list(self.exec_events.events)
 
 
-def _fallback_item(name, conv, fb):
-    item = name.to_json()
-    item["code"] = fb.code
-    item["reason"] = FB_TEXT.get(fb.code, fb.code)
-    return item
-
-
-def reload_members(args):
-    if not os.path.isfile(args.archive):
-        raise ArcError("archive-not-found", "归档不存在: %s" % args.archive, "检查路径是否正确，或使用绝对路径", status="none")
-    scan = scan_raw(args.archive)
-    tf = open_archive(args.archive)
-    try:
-        members = iter_members(tf, scan)
-    except (tarfile.TarError, EOFError, OSError, UnicodeError) as exc:
-        tf.close()
-        raise ArcError(
-            "archive-invalid",
-            "归档成员完整性校验失败（%s）: %s" % (type(exc).__name__, args.archive),
-            "该归档可能已截断；请重新获取，或先用 `arc inspect` 检查",
-            status="not-written",
-        )
-    except Exception:
-        tf.close()
-        raise
-    if not members:
-        tf.close()
-        raise ArcError("archive-invalid", "归档没有任何成员（空归档或已截断）: %s" % args.archive, "先用 `arc inspect` 确认；截断的归档请重新获取", status="none")
-    return tf, members
-
-
-def build_plan(members, dest_b, converter, progress=None):
-    """计划层：把成员列表变成可执行的计划（不写盘；仅 lstat 预判目标是否已存在）。"""
-    plan = ExtractPlan()
+def load_entries(source, out):
+    """加载阶段（决策 v1.4 4.4）：始终两遍 —— 先 count 得到分母，再正式遍历。"""
+    total = source.count(Progress(None, out, label="加载中"))
+    prog = Progress(total, out, label="加载中")
     entries = []
-    for m in members:
-        if progress is not None:
-            progress.update(len(entries) + 1)
-        if is_root_member(m.name_raw):
-            continue  # "./" 只是解压根的描述
-        ok, reason = safe_relpath(m.name_raw)
-        if not ok:
-            item = m.name.to_json()
-            item["reason"] = reason
-            plan.unsafe.append(item)
-            continue
-        conv = converter.convert(m.name)
-        if conv.target is None:
-            item = m.name.to_json()
-            item["reason"] = "parent-directory"
-            plan.unsafe.append(item)
-            continue
-        plan.distribution[m.name.view().cls] += 1
-        for fb in conv.fallbacks:
-            plan.fallbacks.append(_fallback_item(m.name, conv, fb))
-        entries.append(PlannedEntry(m, m.name, conv))
-        plan.link_to[m.name_raw] = conv.target
-    if plan.unsafe:
-        return plan
-    conflicts = []
-    for index, entry in enumerate(entries):
-        exists = entry.member.kind not in ("dir", "special") and lstat_or_none(os.path.join(dest_b, entry.conv.target)) is not None
-        conflicts.append({"key": index, "target": entry.conv.target, "exists": exists})
-    planner = ConflictPlanner()
-    for decision in planner.plan(conflicts):
-        if decision.op != OP_WRITE:
-            plan.skips[decision.key] = decision
-            # 预判跳过：保留键但置 None（硬链接据此区分 link-target-skipped）
-            member_raw = entries[decision.key].name.raw
-            plan.link_to[member_raw] = None
-    plan.entries = entries
-    plan.counts = {
-        "members": len(entries),
-        "files": sum(1 for e in entries if e.member.kind in ("file", "hardlink")),
-        "dirs": sum(1 for e in entries if e.member.kind == "dir"),
-        "links": sum(1 for e in entries if e.member.kind == "symlink"),
-    }
-    if progress is not None:
-        progress.done()
-    return plan
+    for i, entry in enumerate(source.iter_entries(prog)):
+        prog.update(i + 1)
+        entries.append(entry)
+    prog.done()
+    return total, entries
 
 
-def _write_one(entry, target, dest_b, link_to, converter, result):
-    """写一个成员。只影响本成员的问题抛 MemberSkip；环境级问题抛 MemberAbort / OSError。"""
-    m = entry.member
-    name = entry.name
-    ensure_parent(target)
-    if m.kind == "dir":
-        existing = lstat_or_none(target)
-        if existing is None:
-            os.mkdir(target)
-        elif stat.S_ISLNK(existing.st_mode) or not stat.S_ISDIR(existing.st_mode):
-            raise MemberSkip("not-a-directory", "目标位置已被非目录占用: %s" % name.view().utf8)
-        return "dir"
-    if m.kind != "special" and lstat_or_none(target) is not None:
-        raise MemberSkip("target-exists", "目标已存在，不覆盖: %s" % name.view().utf8)
-    if m.kind == "file":
-        src = m.tf.extractfile(m.info)
-        if src is None:
-            raise MemberAbort("archive-invalid", "无法读取成员内容: %s" % name.view().utf8)
-        with open(target, "xb") as fout:
-            shutil.copyfileobj(src, fout, _CHUNK)
-        src.close()
+class Flow(object):
+    """唯一流程（决策 v1.4 4.1）：所有子命令共用。
+
+    1. 加载（count 得到分母 -> iter_entries，进度「加载中 N/T」）
+    2. 判定（op.plan：编码 -> 目标名 -> 回退 -> 冲突）
+    3. dry-run 报表（统一格式；不安全路径在此拒绝）
+    4. apply 执行（进度「处理中 N/M」）
+    5. 完成后报表（统一格式）
+    """
+
+    def run(self, source, op, out, apply):
+        outcome = Outcome()
+        r = TextReport(out)
         try:
-            os.chmod(target, m.mode & 0o7777)
-            os.utime(target, (m.mtime, m.mtime))
-        except OSError:
-            result.warnings.append(dict(name.to_json(), reason="file-attrs"))
-        return "file"
-    if m.kind == "symlink":
-        tgt, fb = converter.convert_link(m.link_raw)
-        if fb is not None:
-            result.fallbacks.append(dict(name.to_json(), code=fb.code, reason=FB_TEXT[fb.code]))
-        os.symlink(tgt, target)
-        return "symlink"
-    if m.kind == "hardlink":
-        if m.link_raw not in link_to:
-            raise MemberSkip("link-target-missing", "硬链接目标不在归档中: %s" % m.name.view().utf8)
-        src_rel = link_to[m.link_raw]
-        if src_rel is None:
-            raise MemberSkip("link-target-skipped", "硬链接目标未解出（可能已被跳过）: %s" % m.name.view().utf8)
-        os.link(os.path.join(dest_b, src_rel), target)
-        return "hardlink"
-    return "special"
+            if not out.json_mode:
+                r.plan_header(op.header_title(apply), op.header_rows(apply))
+            total, entries = load_entries(source, out)
+            outcome.counts["entries"] = total
+            outcome.events = op.plan(entries, source)
+            outcome.warnings = list(getattr(op, "warnings", []))
+            if not out.json_mode:
+                r.summary(op.summary_title(apply), op.summary_rows(source, outcome.events, None))
+                self._event_blocks(r, outcome.events, None)
+            unsafe = outcome.events.of(CAT_FAIL)
+            unsafe = [e for e in unsafe if e.code == E_UNSAFE]
+            if unsafe:
+                raise ArcError(
+                    "unsafe-path",
+                    "包含 %d 个不安全路径（父目录引用 / 绝对路径 / 规范化后越出根目录），已拒绝处理，未写入任何文件" % len(unsafe),
+                    "该来源可能不可信；先用 `arc inspect` 查看详情",
+                    status="not-written",
+                )
+            if not apply:
+                outcome.counts.update(op.counts(outcome.events, None))
+                outcome.code = result_code(outcome.events, None)
+                outcome.data = op.json_data(source, outcome, applied=False)
+                return outcome
+            if hasattr(op, "todo_count"):
+                todo = op.todo_count(entries, outcome.events)
+            else:
+                todo = len(outcome.events.of(CAT_PROCESS))
+            prog = Progress(todo, out, label="处理中")
+            outcome.exec_events = op.execute(entries, outcome.events, prog)
+            prog.done()
+            outcome.written = getattr(op, "written", 0)
+            outcome.aborted = getattr(op, "aborted", False)
+            outcome.abort_reason = getattr(op, "abort_reason", None)
+            outcome.counts.update(op.counts(outcome.events, outcome.exec_events))
+            outcome.code = result_code(outcome.events, outcome.exec_events)
+            outcome.data = op.json_data(source, outcome, applied=True)
+            if not out.json_mode:
+                r.run_footer(op.footer_title(outcome), op.footer_rows(outcome.events, outcome.exec_events))
+                self._event_blocks(r, outcome.events, outcome.exec_events)
+                if outcome.aborted:
+                    r.abort_block(outcome.counts.get("processed", getattr(op, "processed", 0)), total, outcome.written, outcome.abort_reason)
+            return outcome
+        finally:
+            source.close()
+
+    def _event_blocks(self, r, events, exec_events):
+        for category in (CAT_UNCHANGED, CAT_SKIP, CAT_FALLBACK, CAT_FAIL):
+            merged = list(events.of(category)) + (list(exec_events.of(category)) if exec_events is not None else [])
+            r.event_block(category, merged)
 
 
+def result_code(plan_events, exec_events):
+    """退出码（决策 v1.4 4.10）：失败/跳过 -> 1；仅回退 -> 2；否则 0。"""
+    bags = [plan_events] + ([exec_events] if exec_events is not None else [])
+    failed = any(b.has(CAT_FAIL) for b in bags)
+    skipped = any(b.has(CAT_SKIP) for b in bags)
+    fallback = any(b.has(CAT_FALLBACK) for b in bags)
+    return exit_code(failed, skipped, fallback, False)
 
-def execute_extract(plan, dest, out, result, converter):
-    """执行层：创建目标目录 → 五轮写盘 → 目录属性回填；只写进度，不输出逐条结果。"""
-    dest_b = os.fsencode(dest)
-    created_dest = False
-    dirs = []
-    written = 0
-    if not os.path.isdir(dest_b):
-        try:
-            os.makedirs(dest_b, exist_ok=True)
-            created_dest = True
-        except OSError as exc:
-            raise ArcError("dest-unwritable", "无法创建目标目录 %s: %s" % (dest, exc), "检查路径与权限", status="not-written")
-    total_write = sum(1 for entry in plan.entries if entry.member.kind != "special")
-    progress = Progress(total_write, out)
-    done = 0
+
+def inspect_run(path, op, out):
+    """inspect 的唯一入口：加载 -> 判定 -> 报表（只读；报表由 TextReport.inspect 输出）。"""
+    source = op.open_source()
     try:
-        for kind in GENERIC_KINDS:
-            if result.aborted:
-                break
-            for index, entry in enumerate(plan.entries):
-                if result.aborted:
+        total, entries = load_entries(source, out)
+        events = op.plan(entries, source)
+        data = op.json_data(source, events, applied=False)
+    finally:
+        source.close()
+    outcome = Outcome()
+    outcome.events = events
+    outcome.data = data
+    unsafe = [e for e in events.events if e.category == CAT_FAIL and e.code == E_UNSAFE]
+    outcome.code = 1 if unsafe else (2 if (op.dist[DUAL] or op.dist[UNKNOWN]) else 0)
+    if not out.json_mode:
+        TextReport(out).inspect(data)
+    return outcome
+
+
+# --------------------------------------------------------------------------
+# §9 操作（每个子命令一个策略对象：只负责目标名怎么算、动作怎么执行）
+# --------------------------------------------------------------------------
+class Operation(object):
+    """操作策略（决策 v1.4 4.3）。流程与报表由 Flow / TextReport 提供，不得在此分叉。"""
+
+    def __init__(self, **kw):
+        self.written = 0
+        self.aborted = False
+        self.abort_reason = None
+        self.processed = 0
+        self.warnings = []
+
+    # ---- 报表钩子（文本只来自 EVENT_TEXT 与这里的标题 / kv 标签）----
+    def header_title(self, apply):
+        raise NotImplementedError
+
+    def header_rows(self, apply):
+        raise NotImplementedError
+
+    def summary_title(self, apply):
+        raise NotImplementedError
+
+    def summary_rows(self, source, events, exec_events):
+        raise NotImplementedError
+
+    def footer_title(self, outcome):
+        raise NotImplementedError
+
+    def footer_rows(self, events, exec_events):
+        raise NotImplementedError
+
+    # ---- 业务 ----
+    def plan(self, entries, source):
+        raise NotImplementedError
+
+    def execute(self, entries, events, progress):
+        raise NotImplementedError
+
+    def counts(self, events, exec_events):
+        raise NotImplementedError
+
+    def json_data(self, source, outcome, applied):
+        raise NotImplementedError
+
+
+def _event_list(events, bag, category):
+    return [e for e in (events.of(category) if events is not None else [])] + (
+        [e for e in bag.of(category)] if bag is not None else []
+    )
+
+
+def _count_events(bags):
+    counts = dict((c, 0) for c in CATEGORIES)
+    for bag in bags:
+        if bag is None:
+            continue
+        for c in CATEGORIES:
+            counts[c] += len(bag.of(c))
+    return counts
+
+
+def _enc_note(from_encoding):
+    return "（--from-encoding %s）" % from_encoding if from_encoding else "（未指定 --from-encoding：DUAL/UNKNOWN 原样保留）"
+
+
+class _Plan(object):
+    """operation 的判定结果：每条目的处理去向 + 执行所需数据。"""
+
+    __slots__ = ("items", "meta")
+
+    def __init__(self):
+        self.items = {}   # key(index) -> dict(category, code, target, fallbacks, ...)
+        self.meta = {}    # 执行层所需（如 link_to 表）
+
+
+
+class ExtractOp(Operation):
+    """解压：目标 = dest/转码后路径；动作 = 写入文件/目录/链接（决策 v1.4 4.3）。"""
+
+    def __init__(self, dest, name_encoding, from_encoding=None):
+        Operation.__init__(self)
+        self.dest = dest
+        self.name_encoding = name_encoding
+        self.from_encoding = from_encoding
+        self.converter = Converter(name_encoding, from_encoding)
+        self.dest_b = os.fsencode(dest)
+        self.created_dest = False
+        self._dir_attrs = []
+
+    # ---- 报表 ----
+    def header_title(self, apply):
+        return "解压（--apply）" if apply else "解压计划（dry-run；加 --apply 才写盘）"
+
+    def header_rows(self, apply):
+        return [("目标目录", self.dest), ("目标编码", "%s%s" % (self.name_encoding, _enc_note(self.from_encoding)))]
+
+    def summary_title(self, apply):
+        return ""
+
+
+    def summary_rows(self, source, events, exec_events):
+        kinds = {"file": 0, "dir": 0, "symlink": 0, "hardlink": 0, "special": 0}
+        for entry in source.iter_entries():
+            kinds[entry.kind] += 1
+        counts = _count_events([events, exec_events])
+        return [
+            ("条目", "%d（文件 %d，目录 %d，符号链接 %d）" % (sum(kinds.values()), kinds["file"] + kinds["hardlink"], kinds["dir"], kinds["symlink"])),
+            ("无需处理", "%d" % counts[CAT_UNCHANGED]),
+            ("跳过项", "%d" % counts[CAT_SKIP]),
+            ("回退项", "%d" % counts[CAT_FALLBACK]),
+        ]
+
+    def footer_title(self, outcome):
+        return "解压中止" if outcome.aborted else "解压完成"
+
+    def footer_rows(self, events, exec_events):
+        c = _count_events([events, exec_events])
+        return [
+            ("已写入", "%d" % self.written),
+            ("失败", "%d" % c[CAT_FAIL]),
+            ("跳过", "%d" % c[CAT_SKIP]),
+            ("回退项", "%d" % c[CAT_FALLBACK]),
+        ]
+
+    def counts(self, events, exec_events):
+        c = _count_events([events, exec_events])
+        return {
+            "written": self.written,
+            "failed": c[CAT_FAIL],
+            "skipped": c[CAT_SKIP],
+            "fallback": c[CAT_FALLBACK],
+            "unchanged": c[CAT_UNCHANGED],
+        }
+
+    # ---- 判定（纯：不写盘，只 lstat 预判目标是否存在）----
+    def plan(self, entries, source):
+        """返回 EventBag；每条目恰好归入一类（决策 v1.4 4.6）。"""
+        if getattr(source, "empty", False):
+            raise ArcError(
+                "archive-invalid",
+                "归档没有任何成员（空归档或已截断）: %s" % source.path,
+                "先用 `arc inspect` 确认；截断的归档请重新获取",
+                status="none",
+            )
+        plan = _Plan()
+        plan.meta["link_to"] = {}
+        plan.meta["convs"] = {}
+        plan.meta["entries"] = entries
+        convs = []  # [(index, entry, conv)]：进入冲突判定的条目
+        for index, entry in enumerate(entries):
+            item = self._judge_entry(index, entry, plan)
+            if item is None:
+                convs.append((index, entry, plan.meta["convs"][index]))
+        self._judge_conflicts(convs, plan)
+        bag = EventBag()
+        for index, entry in enumerate(entries):
+            item = plan.items[index]
+            if item["category"] == CAT_PROCESS:
+                bag.add(Event(CAT_PROCESS, None, entry.name))
+            else:
+                bag.add(Event(item["category"], item["code"], entry.name, item.get("detail", ""), item.get("conflict_with")))
+        bag.plan = plan
+        return bag
+
+    def _judge_entry(self, index, entry, plan):
+        """单条目判定（不涉及冲突）。返回 None = 需要进入冲突判定；返回 item = 已定类。"""
+        reason = unsafe_reason(entry.raw)
+        if reason is not None:
+            plan.items[index] = {"category": CAT_FAIL, "code": E_UNSAFE, "detail": reason}
+            return plan.items[index]
+        conv = self.converter.convert(entry.name)
+        plan.meta.setdefault("convs", {})[index] = conv
+        if conv.target is None:
+            plan.items[index] = {"category": CAT_FAIL, "code": E_UNSAFE, "detail": "parent-directory"}
+            return plan.items[index]
+        plan.meta["link_to"][entry.raw] = conv.target
+        if entry.kind == "special":
+            plan.meta["link_to"][entry.raw] = None
+            plan.items[index] = {"category": CAT_SKIP, "code": E_SPECIAL, "detail": "typeflag=%r" % entry.handle.type}
+            return plan.items[index]
+        if conv.fallbacks:
+            # 回退项：整条名字原样保留，但仍然要写盘（决策 v1.4 4.6 / v1.3）
+            plan.items[index] = {"category": CAT_FALLBACK, "code": conv.fallbacks[0].code, "process": True}
+        return None
+
+    def _judge_conflicts(self, convs, plan):
+        entries = plan.meta["entries"] if "entries" in plan.meta else None
+        conflicts = []
+        for index, entry, conv in convs:
+            exists = False
+            if entry.kind not in ("dir", "special") and not _missing_dir(self.dest_b):
+                exists = _lstat_bytes(self.dest_b, conv.target) is not None
+            conflicts.append({"key": index, "target": conv.target, "exists": exists})
+        name_of = dict((c[0], c[1].name) for c in convs)
+        for decision in ConflictPlanner().plan(conflicts):
+            current = plan.items.get(decision.key)
+            if decision.op == OP_WRITE:
+                if current is None:
+                    plan.items[decision.key] = {"category": CAT_PROCESS}
+                continue
+            rival = name_of.get(decision.conflicts_with)
+            plan.items[decision.key] = {"category": CAT_SKIP, "code": decision.reason, "conflict_with": rival}
+            plan.items[decision.key].pop("process", None)
+            raw = name_of[decision.key].raw
+            if raw in plan.meta["link_to"]:
+                plan.meta["link_to"][raw] = None
+        for index, _entry, _conv in convs:
+            plan.items.setdefault(index, {"category": CAT_PROCESS})
+
+    # ---- 执行（apply）----
+    def execute(self, entries, events, progress):
+        """五轮写盘（目录 -> 文件 -> 符号链接 -> 硬链接 -> 特殊）；只写进度，不输出逐条结果。"""
+        plan = events.plan
+        link_to = plan.meta["link_to"]
+        out_bag = EventBag()
+        dest_b = self.dest_b
+        if not os.path.isdir(dest_b):
+            try:
+                os.makedirs(dest_b, exist_ok=True)
+                self.created_dest = True
+            except OSError as exc:
+                raise ArcError("dest-unwritable", "无法创建目标目录 %s: %s" % (self.dest, exc), "检查路径与权限", status="not-written")
+        done = 0
+        processed = 0
+        try:
+            for kind in KIND_ORDER:
+                if self.aborted:
                     break
-                if entry.member.kind != kind:
-                    continue
-                result.processed += 1
-                if index in plan.skips:
-                    continue  # 预判冲突：跳过并继续
-                target = os.path.join(dest_b, entry.conv.target)
+                for index, entry in enumerate(entries):
+                    if self.aborted:
+                        break
+                    if entry.kind != kind:
+                        continue
+                    item = plan.items[index]
+                    if item["category"] != CAT_PROCESS and not item.get("process"):
+                        continue
+                    processed += 1
+                    target = join_b(dest_b, plan.meta["convs"][index].target)
+                    try:
+                        if not walk_path_is_plain(dest_b, plan.meta["convs"][index].target):
+                            raise MemberAbort(
+                                E_UNSAFE,
+                                "目标路径中的上级目录是符号链接，拒绝写入以免逃出目标目录: %s" % entry.name.view().utf8,
+                            )
+                        got = self._write_one(entry, target, link_to, out_bag)
+                    except MemberSkip as exc:
+                        out_bag.add(Event(CAT_SKIP, exc.code, entry.name, exc.message))
+                        continue
+                    except MemberAbort as exc:
+                        out_bag.add(Event(CAT_FAIL, exc.code, entry.name, exc.message))
+                        self.aborted = True
+                        self.abort_reason = "%s: %s" % (exc.code, exc.message)
+                        break
+                    except OSError as exc:
+                        if entry.kind == "file" and lstat_or_none(target) is not None:
+                            try:
+                                os.remove(target)
+                            except OSError:
+                                pass
+                        out_bag.add(Event(CAT_FAIL, E_IO, entry.name, "%s: %s" % (type(exc).__name__, exc)))
+                        self.aborted = True
+                        self.abort_reason = "%s: %s" % (E_IO, exc)
+                        break
+                    if got == "dir":
+                        self._dir_attrs.append((target, entry))
+                    if got == "special":
+                        continue
+                    self.written += 1
+                    done += 1
+                    progress.update(done)
+            for target, entry in reversed(self._dir_attrs):
                 try:
-                    if not walk_path_is_plain(dest_b, entry.conv.target):
-                        raise MemberAbort("unsafe-path", "目标路径中的上级目录是符号链接，拒绝写入以免逃出目标目录: %s" % entry.name.view().utf8)
-                    got = _write_one(entry, target, dest_b, plan.link_to, converter, result)
-                except MemberSkip as exc:
-                    result.skipped.append(dict(entry.name.to_json(), code=exc.code, reason=exc.message))
-                    continue
-                except MemberAbort as exc:
-                    result.failed.append(dict(entry.name.to_json(), code=exc.code, reason=exc.message))
-                    result.aborted = True
-                    result.abort_reason = "%s: %s" % (exc.code, exc.message)
-                    break
-                except OSError as exc:
-                    if entry.member.kind == "file" and lstat_or_none(target) is not None:
-                        try:
-                            os.remove(target)
-                        except OSError:
-                            pass
-                    result.failed.append(dict(entry.name.to_json(), reason="%s: %s" % (type(exc).__name__, exc)))
-                    result.aborted = True
-                    result.abort_reason = "io-error: %s" % exc
-                    break
-                if got == "dir":
-                    dirs.append((target, entry.member))
-                if got == "special":
-                    result.skipped.append(dict(entry.name.to_json(), code="special-file", reason="特殊文件（typeflag=%r）不解封" % entry.member.type))
-                    continue
-                written += 1
-                done += 1
-                progress.update(done)
-        progress.done()
-        for target, m in reversed(dirs):
+                    os.chmod(target, entry.mode & 0o7777)
+                    os.utime(target, (entry.mtime, entry.mtime))
+                except OSError:
+                    self.warnings.append(dict(Name(os.fsencode(target[len(dest_b):])).to_json(), reason="dir-attrs"))
+        except Exception:
+            if self.created_dest and self.written == 0:
+                shutil.rmtree(dest_b, ignore_errors=True)
+            raise
+        if self.created_dest and out_bag.has(CAT_FAIL) and self.written == 0:
+            try:
+                os.rmdir(dest_b)
+            except OSError:
+                pass
+        self.processed = processed
+        return out_bag
+
+    def _write_one(self, entry, target, link_to, out_bag):
+        """写一个条目。只影响本条目 -> MemberSkip；环境级问题 -> MemberAbort / OSError。"""
+        m = entry.handle
+        name = entry.name
+        ensure_parent(target)
+        if entry.kind == "dir":
+            existing = lstat_or_none(target)
+            if existing is None:
+                os.mkdir(target)
+            elif stat.S_ISLNK(existing.st_mode) or not stat.S_ISDIR(existing.st_mode):
+                raise MemberSkip(E_NOT_DIR, "目标位置已被非目录占用: %s" % name.view().utf8)
+            return "dir"
+        if entry.kind != "special" and lstat_or_none(target) is not None:
+            raise MemberSkip(E_EXISTS, "目标已存在，不覆盖: %s" % name.view().utf8)
+        if entry.kind == "file":
+            src = m.tf.extractfile(m.info) if m.tf is not None else None
+            if src is None:
+                raise MemberAbort(E_COLLECT_FAILED, "无法读取成员内容: %s" % name.view().utf8)
+            with open(target, "xb") as fout:
+                shutil.copyfileobj(src, fout, _CHUNK)
+            src.close()
             try:
                 os.chmod(target, m.mode & 0o7777)
                 os.utime(target, (m.mtime, m.mtime))
             except OSError:
-                result.warnings.append(dict(Name(os.fsencode(target[len(dest_b):])).to_json(), reason="dir-attrs"))
-    except Exception:
-        if created_dest and written == 0:
-            shutil.rmtree(dest_b, ignore_errors=True)
-        raise
-    if created_dest and result.failed and written == 0:
-        try:
-            os.rmdir(dest_b)
-        except OSError:
-            pass
-    result.written = written
-    result.remaining = len(plan.entries) - result.processed if result.aborted else 0
+                self.warnings.append(dict(name.to_json(), reason="file-attrs"))
+            return "file"
+        if entry.kind == "symlink":
+            tgt, fb = self.converter.convert_link(m.link_raw)
+            if fb is not None:
+                out_bag.add(Event(CAT_FALLBACK, fb.code, name))
+            os.symlink(tgt, target)
+            return "symlink"
+        if entry.kind == "hardlink":
+            if m.link_raw not in link_to:
+                raise MemberSkip(E_LINK_MISSING, "硬链接目标不在归档中: %s" % name.view().utf8)
+            src_rel = link_to[m.link_raw]
+            if src_rel is None:
+                raise MemberSkip(E_LINK_SKIPPED, "硬链接目标未解出（已被跳过）: %s" % name.view().utf8)
+            os.link(join_b(self.dest_b, src_rel), target)
+            return "hardlink"
+        return "special"
+
+    def todo_count(self, entries, events):
+        """执行期进度分母：将被实际写入的条目数（含回退但需写盘者，不含跳过）。"""
+        return sum(1 for i in events.plan.items if events.plan.items[i]["category"] == CAT_PROCESS or events.plan.items[i].get("process"))
+
+    # ---- JSON ----
+    def json_data(self, source, outcome, applied):
+        c = _count_events([outcome.events, outcome.exec_events])
+        dist = count_members([e.name for e in source.iter_entries()])
+        return {
+            "applied": applied,
+            "dest": self.dest,
+            "nameEncoding": self.name_encoding,
+            "fromEncoding": self.from_encoding,
+            "counts": {
+                "members": outcome.counts.get("entries", 0),
+                "fallback": c[CAT_FALLBACK],
+                "skipped": c[CAT_SKIP],
+                "unchanged": c[CAT_UNCHANGED],
+                "written": self.written,
+            },
+            "distributionUnit": "member",
+            "distribution": dist,
+            "fallback": [e.to_json() for e in _event_list(outcome.events, outcome.exec_events, CAT_FALLBACK)],
+            "skipped": [e.to_json() for e in _event_list(outcome.events, outcome.exec_events, CAT_SKIP)],
+            "unchanged": [e.to_json() for e in _event_list(outcome.events, outcome.exec_events, CAT_UNCHANGED)],
+            "failed": [e.to_json() for e in _event_list(outcome.events, outcome.exec_events, CAT_FAIL)],
+        }
 
 
-def _entry_extra(item):
-    extra = []
-    code = item.get("code") or ""
-    text = FB_TEXT.get(code)
-    if text is None:
-        text = item.get("reason") or ""
-    extra.append("    原因：    %s%s" % (code, (" —— " + text) if text else ""))
-    return extra
-
-
-def _render_entry(r, item):
-    r.name_block(raw=bytes.fromhex(item["rawHex"]), utf8=item["utf8"], gbk=item["gbk"], extra=_entry_extra(item))
-    rival = item.get("conflictsWith")
-    if rival:
-        r.line("    撞名对象：%s" % rival["rawHex"])
-        r.line("      UTF-8：  %s" % view_text(rival["utf8"]))
-        r.line("      GBK：    %s" % view_text(rival["gbk"]))
-
-
-def _enc_note(from_encoding):
-    return "（--from-encoding %s）" % from_encoding if from_encoding else "（未指定 --from-encoding：DUAL/UNKNOWN 原样落盘）"
-
-
-def report_unknown_note(r, plan, from_encoding):
-    """--from-encoding 无法消解 UNKNOWN：显式提示，避免用户误以为参数已生效。"""
-    if not from_encoding:
-        return
-    unknown = [fb for fb in plan.fallbacks if fb.get("code") == FB_UNKNOWN]
-    if unknown:
-        r.line("  提示：%d 个 UNKNOWN 路径不受 --from-encoding 影响（整条路径既非合法 UTF-8 也非合法 GBK）" % len(unknown))
-
-
-def report_plan(r, plan, skipped_json):
-    """dry-run 报表：头部已由调用方在扫描前输出，这里只输出清单摘要与明细。"""
-    r.kv("成员", "%d（文件 %d，目录 %d，符号链接 %d）" % (plan.counts["members"], plan.counts["files"], plan.counts["dirs"], plan.counts["links"]))
-    r.kv("跳过项", "%d" % len(plan.skips))
-    r.kv("回退项", "%d" % len(plan.fallbacks))
-    r.list_section("跳过项", skipped_json, lambda item: _render_entry(r, item))
-    r.list_section("回退项", plan.fallbacks, lambda item: _render_entry(r, item))
-
-
-def report_run(r, plan, result, skipped_json):
-    """apply 报表：汇总 + 全部明细（跳过项 = 预判跳过 + 执行期跳过）。"""
-    fallbacks = list(plan.fallbacks) + list(result.fallbacks)
-    all_skipped = list(skipped_json) + list(result.skipped)
-    r.line("")
-    r.line("解压中止" if result.aborted else "解压完成")
-    r.kv("已写入", "%d" % result.written)
-    r.kv("失败", "%d" % len(result.failed))
-    r.kv("跳过", "%d" % len(all_skipped))
-    r.kv("回退项", "%d" % len(fallbacks))
-    r.list_section("跳过项", all_skipped, lambda item: _render_entry(r, item))
-    r.list_section("失败项", result.failed, lambda item: _render_entry(r, item))
-    r.list_section("回退项", fallbacks, lambda item: _render_entry(r, item))
-    if result.aborted:
-        r.abort_block(result.processed, len(plan.entries), result.written, result.abort_reason)
-    else:
-        r.line("")
-        r.line("状态：%s" % ("部分已写盘" if result.written else "未写盘"))
-
-
-def _result_json(plan, result, skipped_json, args, applied):
-    out = {
-        "applied": applied,
-        "dest": args.dest,
-        "nameEncoding": args.name_encoding,
-        "fromEncoding": args.from_encoding,
-        "counts": dict(plan.counts, fallback=len(plan.fallbacks), skipped=len(skipped_json)),
-        "distributionUnit": "member",
-        "distribution": plan.distribution,
-        "fallback": list(plan.fallbacks) + list(result.fallbacks if applied else []),
-        "skipped": list(skipped_json) + (list(result.skipped) if applied else []),
-        "failed": list(result.failed),
-        "warnings": list(result.warnings),
-        "written": result.written,
-        "aborted": result.aborted,
-        "processed": result.processed,
-        "remaining": result.remaining,
-        "abortReason": result.abort_reason,
-        "memberCount": len(plan.entries),
-    }
-    return out
-
-
-def cmd_extract(args, out):
-    name_encoding = check_encoding(args.name_encoding)
-    from_encoding = check_encoding(args.from_encoding)
-    require_posix("extract")
-    r = TextReport(out)
-    converter = Converter(name_encoding, from_encoding)
-    # 头部在扫描开始前输出（决策 v1.3 4.9）
-    if not out.json_mode:
-        if args.apply:
-            r.line("解压（--apply）")
-        else:
-            r.line("解压计划（dry-run；加 --apply 才写盘）")
-        r.kv("目标目录", args.dest)
-        r.kv("目标编码", "%s%s" % (name_encoding, _enc_note(from_encoding)))
-    tf, members = reload_members(args)
+def _missing_dir(path_b):
+    """目标目录不存在（或父级不是目录）时为真：此时不可能出现同名冲突。"""
     try:
-        plan = build_plan(members, os.fsencode(args.dest), converter, progress=Progress(len(members), out))
-        report_unknown_note(r, plan, from_encoding)
-        if plan.unsafe:
-            r.list_section("不安全路径", plan.unsafe, lambda item: _render_entry(r, item))
-            raise ArcError(
-                "unsafe-path",
-                "归档包含 %d 个不安全路径（父目录引用 / 绝对路径 / 规范化后越出目标目录），已拒绝解压，未写入任何文件" % len(plan.unsafe),
-                "该归档可能来自不可信来源；先用 `arc inspect` 查看详情",
-                status="not-written",
-            )
-        skipped_json = []
-        for index in sorted(plan.skips):
-            entry = plan.entries[index]
-            rival = None
-            key = plan.skips[index].conflicts_with
-            if isinstance(key, int) and 0 <= key < len(plan.entries):
-                rival = plan.entries[key].name
-            skipped_json.append(conflict_json(plan.skips[index], entry.name, rival))
-        result = RunResult()
-        if not args.apply:
-            report_plan(r, plan, skipped_json)
-            code = plan.exit_code(result)
-            data = _result_json(plan, result, skipped_json, args, applied=False)
-            finalize(data, code, written=False)
-            if code:
-                if skipped_json:
-                    data["error"] = "有 %d 个成员会因目标已存在被跳过" % len(skipped_json)
-                    data["hint"] = "换一个空的 --dest，或用 --json 查看跳过清单"
-                else:
-                    data["error"] = "存在回退项（DUAL/UNKNOWN 将原样落盘）"
-                    data["hint"] = "加 --from-encoding 消解 DUAL，或加 --apply 查看实际结果"
-            if out.json_mode:
-                out.emit_json(data)
-            return code
-        execute_extract(plan, args.dest, out, result, converter)
-        code = plan.exit_code(result)
-        data = _result_json(plan, result, skipped_json, args, applied=True)
-        finalize(data, code, written=result.written)
-        if code == 1:
-            if result.aborted:
-                data["error"] = "解压已中止（%s）" % (result.abort_reason or "未提供原因")
+        return not os.path.isdir(path_b)
+    except OSError:
+        return True
+
+
+def _lstat_bytes(base_b, rel_b):
+    """base/rel 的 lstat；Windows 的 bytes 路径拼接会按 UTF-8 解码，故只判「无同名项」。"""
+    if os.name != "posix":
+        return None
+    return lstat_or_none(join_b(base_b, rel_b))
+
+
+def _fold(path, dir_map):
+    """把路径按 dir_map（原路径 -> 改名后路径）中最长的前缀替换。"""
+    for old in sorted(dir_map, key=len, reverse=True):
+        if path == old or path.startswith(old + b"/"):
+            return dir_map[old] + path[len(old):]
+    return path
+
+
+class RenameOp(Operation):
+    """改名：目标 = 同一目录下转码后的 basename；动作 = os.rename（决策 v1.4 4.3）。"""
+
+    def __init__(self, root, to_encoding, from_encoding=None):
+        Operation.__init__(self)
+        self.root = root
+        self.root_b = os.fsencode(root)
+        self.to_encoding = to_encoding
+        self.from_encoding = from_encoding
+        self.converter = Converter(to_encoding, from_encoding)
+
+    # ---- 报表 ----
+    def header_title(self, apply):
+        return "改名（--apply）" if apply else "改名计划（dry-run；加 --apply 才改名）"
+
+    def header_rows(self, apply):
+        return [("目标目录", self.root), ("目标编码", "%s%s" % (self.to_encoding, _enc_note(self.from_encoding)))]
+
+    def summary_title(self, apply):
+        return ""
+
+
+    def summary_rows(self, source, events, exec_events):
+        kinds = {"file": 0, "dir": 0, "symlink": 0, "hardlink": 0, "special": 0}
+        for entry in source.iter_entries():
+            kinds[entry.kind] += 1
+        counts = _count_events([events, exec_events])
+        return [
+            ("条目", "%d（文件 %d，目录 %d，符号链接 %d）" % (sum(kinds.values()), kinds["file"], kinds["dir"], kinds["symlink"])),
+            ("无需处理", "%d" % counts[CAT_UNCHANGED]),
+            ("跳过项", "%d" % counts[CAT_SKIP]),
+            ("回退项", "%d" % counts[CAT_FALLBACK]),
+        ]
+
+    def footer_title(self, outcome):
+        return "改名完成"
+
+    def footer_rows(self, events, exec_events):
+        c = _count_events([events, exec_events])
+        return [
+            ("已改名", "%d" % self.written),
+            ("失败", "%d" % c[CAT_FAIL]),
+            ("无需处理", "%d" % c[CAT_UNCHANGED]),
+            ("跳过", "%d" % c[CAT_SKIP]),
+            ("回退项", "%d" % c[CAT_FALLBACK]),
+        ]
+
+    def counts(self, events, exec_events):
+        c = _count_events([events, exec_events])
+        return {
+            "renamed": self.written,
+            "failed": c[CAT_FAIL],
+            "unchanged": c[CAT_UNCHANGED],
+            "skipped": c[CAT_SKIP],
+            "fallback": c[CAT_FALLBACK],
+        }
+
+
+class _RenameCont(object):
+
+    # ---- 判定 ----
+    def _occupied(self, parent, name):
+        """目标 basename 在该目录里是否已真实存在（磁盘判定；同批移动项由其自身目标推断）。"""
+        return lstat_or_none(join_b(self.root_b, (parent + b"/" if parent else b"") + name)) is not None
+
+    def plan(self, entries, source):
+        """每条目归入一类：process / unchanged / skip / fallback（决策 v1.4 4.3 / 4.6）。"""
+        new_of = {}
+        fb_of = {}
+        for index, entry in enumerate(entries):
+            info = resolve_path(entry.raw, entry.name.pax_path, self.from_encoding)
+            if info.cls == ASCII:
+                new_of[index], fb_of[index] = entry.raw, None
+            elif info.unicode is None:
+                new_of[index], fb_of[index] = None, (FB_DUAL if info.cls == DUAL else FB_UNKNOWN)
             else:
-                data["error"] = "解压未完全成功（失败 %d，跳过 %d）" % (len(result.failed), len(skipped_json))
-            data["hint"] = "查看 failed / skipped / fallback 清单"
-        elif code == 2:
-            data["error"] = "存在回退项（原样字节）"
-            data["hint"] = "加 --from-encoding 消解 DUAL；encode 失败项只能保持原字节"
-        if out.json_mode:
-            out.emit_json(data)
-        report_run(r, plan, result, skipped_json)
-        return code
-    finally:
-        tf.close()
+                try:
+                    new_of[index], fb_of[index] = info.unicode.encode(self.to_encoding), None
+                except UnicodeEncodeError:
+                    new_of[index], fb_of[index] = None, FB_ENCODE
+        by_dir = {}
+        for index, entry in enumerate(entries):
+            by_dir.setdefault(entry.name.parent, []).append(index)
+        items = {}
+        for parent in sorted(by_dir):
+            group = sorted(by_dir[parent], key=lambda i: entries[i].raw)
+            old_names = set(entries[i].raw for i in group)
+            # 目标 = 同目录下转码后的 basename
+            tgt_of = {}
+            for i in group:
+                raw_new = new_of[i]
+                if raw_new is not None:
+                    cut = raw_new.rfind(b"/")
+                    if cut >= 0:
+                        raw_new = raw_new[cut + 1:]
+                tgt_of[i] = raw_new
+            key_of_raw = dict((entries[i].raw, i) for i in group)
+            conflicts = []
+            for i in group:
+                raw_new = tgt_of[i]
+                if raw_new is None:
+                    conflicts.append({"key": i, "target": None})
+                    continue
+                mate = key_of_raw.get(raw_new)
+                partner = tgt_of.get(mate) if mate is not None else None
+                is_cycle = mate is not None and partner is not None and partner != raw_new
+                if raw_new == entries[i].name.basename:
+                    # 原名即目标：只有「另一项要改到这个原名」才算撞名；否则无需处理
+                    other = [j for j in group if j != i and tgt_of.get(j) == raw_new and tgt_of.get(j) != entries[j].name.basename]
+                    conflicts.append({"key": i, "target": None, "exists": bool(other), "cycle": False, "unchanged": not other})
+                    continue
+                # 占用者：同目录中「不改名」的另一项（其磁盘名仍保留 raw_new）
+                occupied = mate is not None and mate != i and new_of.get(mate) == raw_new and not is_cycle
+                conflicts.append({"key": i, "target": raw_new, "exists": occupied, "cycle": is_cycle, "cycleWith": mate if is_cycle else None})
+            flags = dict((c["key"], c) for c in conflicts)
+            for decision in ConflictPlanner().plan(conflicts):
+                i = decision.key
+                if tgt_of[i] is None:
+                    if decision.op == OP_SKIP_EXISTS:
+                        items[i] = {"category": CAT_SKIP, "code": E_EXISTS}
+                    else:
+                        items[i] = {"category": CAT_FALLBACK, "code": fb_of[i]}
+                elif flags[i].get("unchanged"):
+                    items[i] = {"category": CAT_UNCHANGED}
+                elif decision.op == OP_SKIP_DUPLICATE:
+                    items[i] = {"category": CAT_SKIP, "code": E_DUPLICATE}
+                elif decision.op == OP_SKIP_CYCLE:
+                    items[i] = {"category": CAT_SKIP, "code": E_CYCLE, "detail": "与 %s 互为目标" % _hex(entries[decision.conflicts_with].raw) if decision.conflicts_with is not None else ""}
+                elif decision.op == OP_SKIP_EXISTS:
+                    items[i] = {"category": CAT_SKIP, "code": E_EXISTS}
+                else:
+                    items[i] = {"category": CAT_PROCESS, "new_name": tgt_of[i]}
+        plan = _Plan()
+        plan.items = items
+        plan.meta["entries"] = entries
+        bag = EventBag()
+        for index, entry in enumerate(entries):
+            item = items[index]
+            if item["category"] == CAT_PROCESS:
+                bag.add(Event(CAT_PROCESS, None, entry.name))
+            else:
+                bag.add(Event(item["category"], item.get("code"), entry.name, item.get("detail", ""), item.get("conflict_with")))
+        bag.plan = plan
+        return bag
 
 
-# --------------------------------------------------------------------------
-# §11 pack
-# --------------------------------------------------------------------------
-class PackPlan(object):
-    __slots__ = ("entries", "excluded", "errors", "skipped")
+def _hex(raw):
+    return raw.hex()
 
-    def __init__(self):
-        self.entries = []
-        self.excluded = 0
-        self.errors = []
-        self.skipped = []
+
+class _RenameCont2(object):
+
+    # ---- 执行 ----
+    def moves(self, entries, events):
+        """把判定展开为实际移动 [(src_rel, dst_rel, index)]（决策 v1.4 4.3）。
+
+        目录按深度降序（子目录先改、父目录后改）；文件/链接在目录改名完成后按折叠后的
+        路径执行；被跳过目录的子树保持原地。
+        """
+        plan = events.plan
+        dir_map = {}
+        moves = []
+        working = [(i, entries[i]) for i in plan.items if plan.items[i]["category"] == CAT_PROCESS]
+        order = sorted(working, key=lambda p: (p[1].raw.count(b"/"), p[1].raw), reverse=True)
+        skipped_dirs = [
+            entries[i].raw
+            for i in plan.items
+            if plan.items[i]["category"] in (CAT_SKIP, CAT_FALLBACK) and entries[i].kind == "dir"
+        ]
+        for index, entry in order:
+            if entry.kind != "dir":
+                continue
+            moved_parent = _fold(entry.name.parent, dir_map)
+            dst_rel = (moved_parent + b"/" if moved_parent else b"") + plan.items[index]["new_name"]
+            dir_map[entry.raw] = dst_rel
+            if entry.raw != dst_rel:
+                moves.append((entry.raw, dst_rel, index))
+        for index, entry in order:
+            if entry.kind == "dir":
+                continue
+            if any(entry.raw == s or entry.raw.startswith(s + b"/") for s in skipped_dirs):
+                continue
+            moved_parent = _fold(entry.name.parent, dir_map)
+            dst_rel = (moved_parent + b"/" if moved_parent else b"") + plan.items[index]["new_name"]
+            if entry.raw != dst_rel:
+                moves.append((entry.raw, dst_rel, index))
+        return moves
+
+    def execute(self, entries, events, progress):
+        out_bag = EventBag()
+        moves = self.moves(entries, events)
+        done = 0
+        for src_rel, dst_rel, index in moves:
+            entry = entries[index]
+            try:
+                dst = join_b(self.root_b, dst_rel)
+                existing = lstat_or_none(dst)
+                if existing is not None:
+                    # v1.1 容错：目标是一个空目录（同名但不同字节的目录项）时先删除再改名
+                    if stat.S_ISDIR(existing.st_mode) and not os.listdir(dst):
+                        os.rmdir(dst)
+                    else:
+                        raise OSError(errno.EEXIST, "目标已存在")
+                os.rename(join_b(self.root_b, src_rel), dst)
+                self.written += 1
+            except OSError as exc:
+                out_bag.add(Event(CAT_FAIL, E_IO, entry.name, "%s: %s" % (type(exc).__name__, exc)))
+            done += 1
+            progress.update(done)
+        self.processed = done
+        return out_bag
+
+    # ---- JSON ----
+    def json_data(self, source, outcome, applied):
+        c = _count_events([outcome.events, outcome.exec_events])
+        return {
+            "applied": applied,
+            "dir": self.root,
+            "toEncoding": self.to_encoding,
+            "fromEncoding": self.from_encoding,
+            "counts": {
+                "renamed": self.written,
+                "failed": c[CAT_FAIL],
+                "unchanged": c[CAT_UNCHANGED],
+                "skipped": c[CAT_SKIP],
+                "fallback": c[CAT_FALLBACK],
+            },
+            "renamed": [],
+            "unchanged": [e.to_json() for e in _event_list(outcome.events, outcome.exec_events, CAT_UNCHANGED)],
+            "skipped": [e.to_json() for e in _event_list(outcome.events, outcome.exec_events, CAT_SKIP)],
+            "fallback": [e.to_json() for e in _event_list(outcome.events, outcome.exec_events, CAT_FALLBACK)],
+            "failed": [e.to_json() for e in _event_list(outcome.events, outcome.exec_events, CAT_FAIL)],
+        }
+
+
+class PackOp(Operation):
+    """打包：目标 = 新归档条目；动作 = 写 tar（决策 v1.4 4.3 / 4.9，行为不变）。"""
+
+    def __init__(self, archive, pax, from_encoding=None, excludes=None):
+        Operation.__init__(self)
+        self.archive = archive
+        self.pax = pax
+        self.from_encoding = from_encoding
+        self.excludes = list(excludes or [])
+        self.encoded = []
+        self.source_root = None
+
+    def header_title(self, apply):
+        return "打包完成" if apply else "打包计划（dry-run；加 --apply 才写文件）"
+
+    def header_rows(self, apply):
+        rows = [("归档", self.archive)]
+        if apply:
+            rows.append(("PAX", "on" if self.pax else "off"))
+        return rows
+
+    def summary_title(self, apply):
+        return self.header_title(apply)
+
+    def summary_rows(self, source, events, exec_events):
+        counts = _count_events([events, exec_events])
+        return [
+            ("条目", "%d（PAX %s）" % (source.summary()["entryCount"] + (0 if self.pax else 1), "on" if self.pax else "off")),
+            ("排除", "%d" % _count_excluded(source.root_b, self.excludes)),
+            ("跳过项", "%d" % counts[CAT_SKIP]),
+        ]
+
+    def footer_title(self, outcome):
+        return "打包完成"
+
+    def footer_rows(self, events, exec_events):
+        c = _count_events([events, exec_events])
+        return [("已写入", "%d" % self.written), ("失败", "%d" % c[CAT_FAIL]), ("跳过", "%d" % c[CAT_SKIP])]
+
+    def counts(self, events, exec_events):
+        c = _count_events([events, exec_events])
+        return {"entries": self.written, "skipped": c[CAT_SKIP], "failed": c[CAT_FAIL]}
+
+    # ---- 判定 ----
+    def plan(self, entries, source):
+        self.source_root = source.root
+        bag = EventBag()
+        plan = _Plan()
+        if self.pax:
+            for entry in entries:
+                if try_decode(entry.raw, self.from_encoding) is None:
+                    self.encoded.append((entry.name, None))
+                if entry.kind == "symlink":
+                    tgt_b = os.readlink(os.path.join(source.root_b, entry.raw))
+                    if try_decode(tgt_b, self.from_encoding) is None:
+                        self.encoded.append((entry.name, NameView(tgt_b)))
+        for index, entry in enumerate(entries):
+            if entry.kind == "special":
+                plan.items[index] = {"category": CAT_SKIP, "code": E_SPECIAL, "detail": "特殊文件不打包"}
+                bag.add(Event(CAT_SKIP, E_SPECIAL, entry.name, "特殊文件不打包"))
+            else:
+                plan.items[index] = {"category": CAT_PROCESS}
+                bag.add(Event(CAT_PROCESS, None, entry.name))
+        bag.plan = plan
+        return bag
+
+    # ---- 执行 ----
+    def execute(self, entries, events, progress):
+        tmp = self.archive + ".arc-tmp"
+        out_bag = EventBag()
+        written = 0
+        try:
+            with TarWriter(tmp, pax=self.pax, compress="gz") as w:
+                if not self.pax:
+                    w.add_dir(b"./")
+                    written += 1
+                for index, entry in enumerate(entries):
+                    if events.plan.items[index]["category"] != CAT_PROCESS:
+                        continue
+                    arc_name = _pack_arc_name(entry.raw, self.pax, self.from_encoding)
+                    abs_b = os.path.join(os.fsencode(self.source_root), entry.raw)
+                    if entry.kind == "dir":
+                        w.add_dir(arc_name + "/" if isinstance(arc_name, str) else arc_name + b"/", entry.handle)
+                    elif entry.kind == "file":
+                        try:
+                            w.add_file(arc_name, abs_b, entry.handle)
+                        except (ValueError, tarfile.TarError) as exc:
+                            raise ArcError(
+                                "name-too-long",
+                                "成员名无法写入归档（%s）: %s" % (exc, NameView(entry.raw).utf8),
+                                "缩短该路径，或先把目录移到更浅的位置",
+                                status="not-written",
+                            )
+                    else:
+                        tgt = os.readlink(abs_b)
+                        if self.pax:
+                            tgt = tgt.decode(self.from_encoding)
+                        w.add_symlink(arc_name, tgt, entry.handle)
+                    written += 1
+                    progress.update(written)
+            os.replace(tmp, self.archive)
+        except BaseException:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+            raise
+        self.written = written
+        self.processed = written
+        return out_bag
+
+    # ---- JSON ----
+    def json_data(self, source, outcome, applied):
+        c = _count_events([outcome.events, outcome.exec_events])
+        return {
+            "ok": True,
+            "archive": self.archive,
+            "pax": "on" if self.pax else "off",
+            "fromEncoding": self.from_encoding if self.pax else None,
+            "entries": self.written,
+            "excluded": _count_excluded(source.root_b, self.excludes),
+            "compression": "gzip",
+            "applied": applied,
+            "skipped": [e.to_json() for e in outcome.events.of(CAT_SKIP)],
+        }
 
 
 def _pack_arc_name(rel, pax, from_encoding):
@@ -1770,376 +2376,147 @@ def _entry_json(rel):
     return view.to_json()
 
 
-def plan_pack(root_b, excludes, pax, from_encoding):
-    """遍历 + PAX 编码校验（不写盘）。"""
-    plan = PackPlan()
-    entries = walk_tree(root_b, excludes)
-    plan.excluded = _count_excluded(root_b, excludes)
-    for rel, abs_b, st, kind in entries:
-        if kind == "special":
-            item = _entry_json(rel)
-            item["code"] = "special-file"
-            item["reason"] = "特殊文件不打包"
-            plan.skipped.append(item)
-            continue
-        plan.entries.append((rel, abs_b, st, kind))
-    if pax:
-        for rel, abs_b, st, kind in plan.entries:
-            if try_decode(rel, from_encoding) is None:
-                plan.errors.append((NameView(b"./" + rel), None))
-            if kind == "symlink":
-                tgt_b = os.readlink(abs_b)
-                if try_decode(tgt_b, from_encoding) is None:
-                    plan.errors.append((NameView(b"./" + rel), NameView(tgt_b)))
-    return plan
+# --------------------------------------------------------------------------
+# §10 inspect（只读；来源自动识别；复用 Flow）
+# --------------------------------------------------------------------------
+_FMT_LABEL = {"gnu": "GNU（无 PAX）", "pax": "PAX", "ustar": "ustar", "unknown": "未知"}
+SUGGEST_LABEL = {"gbk": "目标机器为 GBK", "utf-8": "目标机器为 UTF-8"}
 
 
-def report_pack(r, archive, plan, pax, applied):
-    if applied:
-        r.line("打包完成")
+def _encode_cmd(path, verb, target, src=None):
+    if verb == "extract":
+        cmd = "arc extract %s --dest ./out --name-encoding %s" % (path, target)
     else:
-        r.line("打包计划（dry-run；加 --apply 才写文件）")
-    r.kv("归档", archive)
-    r.kv("条目", "%d（PAX %s）" % (len(plan.entries) + (0 if pax else 1), "on" if pax else "off"))
-    r.kv("排除", "%d" % plan.excluded)
-
-    def render(item):
-        extra = ("    原因：    %s —— %s" % (item["code"], item["reason"]),)
-        r.name_block(raw=bytes.fromhex(item["rawHex"]), utf8=item["utf8"], gbk=item["gbk"], extra=extra)
-
-    r.list_section("条目", plan.entries, lambda e: r.name_block(name=NameView(b"./" + e[0])))
-    r.list_section("跳过项", plan.skipped, render)
+        cmd = "arc rename %s --to-encoding %s" % (path, target)
+    if src is not None:
+        cmd += " --from-encoding %s" % src
+    return cmd
 
 
-def execute_pack(archive, plan, pax, from_encoding):
-    """写归档（先写临时文件，成功后原子替换）；返回写入的条目数。"""
-    tmp = archive + ".arc-tmp"
-    try:
-        with TarWriter(tmp, pax=pax, compress="gz") as w:
-            if not pax:
-                w.add_dir(b"./")
-            for rel, abs_b, st, kind in plan.entries:
-                arc_name = _pack_arc_name(rel, pax, from_encoding)
-                if kind == "dir":
-                    # 目录成员名以 "/" 结尾（与 v1.1 行为一致：空目录也要能被识别为目录）
-                    w.add_dir(arc_name + "/" if isinstance(arc_name, str) else arc_name + b"/", st)
-                elif kind == "file":
-                    try:
-                        w.add_file(arc_name, abs_b, st)
-                    except (ValueError, tarfile.TarError) as exc:
-                        raise ArcError(
-                            "name-too-long",
-                            "成员名无法写入归档（%s）: %s" % (exc, NameView(rel).utf8),
-                            "缩短该路径，或先把目录移到更浅的位置",
-                            status="not-written",
-                        )
-                else:
-                    tgt = os.readlink(abs_b)
-                    if pax:
-                        tgt = tgt.decode(from_encoding)
-                    w.add_symlink(arc_name, tgt, st)
-        os.replace(tmp, archive)
-    except BaseException:
-        if os.path.exists(tmp):
-            os.remove(tmp)
-        raise
-    return len(plan.entries) + (0 if pax else 1)
+def suggest_commands(path, dist, verb="extract"):
+    """按 4.2.6 与 J-2 产出建议命令 (commands, notes)。规则优先级：1 > 2 > 3 > 4。"""
+    notes = []
+    if dist[DUAL] == 0:  # 规则 1：无 DUAL，不需要源编码
+        return [
+            {"target": "gbk", "command": _encode_cmd(path, verb, "gbk")},
+            {"target": "utf-8", "command": _encode_cmd(path, verb, "utf-8")},
+        ], notes
+    u8 = dist[UTF8]
+    gb = dist[GBK]
+    if u8 != gb:  # 规则 2：数量不等，取多者
+        src = "utf-8" if u8 > gb else "gbk"
+        return [
+            {"target": "gbk", "command": _encode_cmd(path, verb, "gbk", src)},
+            {"target": "utf-8", "command": _encode_cmd(path, verb, "utf-8", src)},
+        ], notes
+    if u8 > 0:  # 规则 3：相等且都 > 0，两种源都列出
+        cmds = []
+        for src in ("utf-8", "gbk"):
+            for target in ("gbk", "utf-8"):
+                cmds.append({"target": target, "command": _encode_cmd(path, verb, target, src) + "  # 按包内实际源编码选择"})
+        notes.append("DUAL 数量 > 0 且 UTF-8 与 GBK 数量相等，无法确定源编码，两种都列出")
+        return cmds, notes
+    # 规则 4：相等且都为 0
+    notes.append("若包内源编码为 GBK，请把 --from-encoding 改为 gbk")
+    return [
+        {"target": "gbk", "command": _encode_cmd(path, verb, "gbk", "utf-8")},
+        {"target": "utf-8", "command": _encode_cmd(path, verb, "utf-8", "utf-8")},
+    ], notes
 
 
-def cmd_pack(args, out):
-    pax = args.pax == "on"
-    from_encoding = check_encoding(args.from_encoding)
-    if pax and from_encoding is None:
-        raise ArcError(
-            "from-encoding-required",
-            "--pax on 必须指定 --from-encoding",
-            "源文件名字节是 utf-8 还是 gbk？例如 --from-encoding gbk",
-            status="not-written",
-        )
-    require_posix("pack")
-    if not os.path.isdir(args.dir):
-        raise ArcError("dir-not-found", "目录不存在: %s" % args.dir, "检查路径是否正确", status="none")
-    excludes = list(args.exclude or [])
-    if args.exclude_vcs:
-        excludes.extend(VCS_PATTERNS)
-    plan = plan_pack(os.fsencode(args.dir), excludes, pax, from_encoding)
-    r = TextReport(out)
-    if plan.errors:
-        for name, target in plan.errors:
-            line = "[ERROR] 无法按 %s 解码: %s" % (from_encoding, name.utf8)
-            if target is not None:
-                line += " -> %s" % target.utf8
-            out.info(line)
-        raise ArcError(
-            "encode-invalid",
-            "%d 个名字无法按 %s 解码，未生成归档" % (len(plan.errors), from_encoding),
-            "确认源编码（utf-8 或 gbk），或改用 --pax off 原样打包",
-            status="not-written",
-        )
-    result = {
-        "ok": True,
-        "archive": args.archive,
-        "pax": "on" if pax else "off",
-        "fromEncoding": from_encoding if pax else None,
-        "entries": len(plan.entries) + (0 if pax else 1),
-        "excluded": plan.excluded,
-        "compression": "gzip",
-        "applied": bool(args.apply),
-        "skipped": list(plan.skipped),
-    }
-    if not args.apply:
-        report_pack(r, args.archive, plan, pax, applied=False)
-        if out.json_mode:
-            out.emit_json(result)
-        return 0
-    execute_pack(args.archive, plan, pax, from_encoding)
-    report_pack(r, args.archive, plan, pax, applied=True)
-    if out.json_mode:
-        out.emit_json(result)
-    return 0
+class InspectOp(Operation):
+    """只读体检：名字分布、DUAL/UNKNOWN、不安全路径、建议命令（决策 v1.4 4.5）。"""
+
+    def __init__(self, path, source_kind):
+        Operation.__init__(self)
+        self.path = path
+        self.source_kind = source_kind
+        self.dist = dict((k, 0) for k in CLASS_ORDER)
+        self.unsafe_items = []
+        self.commands = []
+        self.notes = []
+        self.src_summary = {}
+
+    # ---- 报表钩子（Flow 只调用 header / execute 的进度；inspect 用 report_inspect）----
+    def header_title(self, apply):
+        return "来源：%s" % self.path
+
+    def header_rows(self, apply):
+        return []
+
+    def summary_title(self, apply):
+        return "体检"
+
+    def summary_rows(self, source, events, exec_events):
+        return []
+
+    def footer_title(self, outcome):
+        return ""
+
+    def footer_rows(self, events, exec_events):
+        return []
+
+    def counts(self, events, exec_events):
+        return dict((c, len(events.of(c))) for c in CATEGORIES)
+
+    def plan(self, entries, source):
+        bag = EventBag()
+        for entry in entries:
+            view = entry.name.view()
+            self.dist[view.cls] += 1
+            if view.cls in (DUAL, UNKNOWN):
+                code = FB_DUAL if view.cls == DUAL else FB_UNKNOWN
+                event = Event(CAT_FALLBACK, code, entry.name)
+                bag.add(event)
+            reason = unsafe_reason(entry.raw)
+            if reason is not None:
+                self.unsafe_items.append((entry.name, reason))
+                bag.add(Event(CAT_FAIL, E_UNSAFE, entry.name, reason))
+        verb = "rename" if self.source_kind == "directory" else "extract"
+        self.commands, self.notes = suggest_commands(self.path, self.dist, verb)
+        self.src_summary = source.summary()
+        bag.plan = _Plan()
+        return bag
+
+    def execute(self, entries, events, progress):
+        raise ArcError("inspect-readonly", "inspect 为只读子命令", status="none")
+
+    def open_source(self):
+        if self.source_kind == "directory":
+            return DirSource(self.path)
+        return ArchiveSource(self.path)
+
+    def json_data(self, source, events, applied):
+        return {
+            "source": self.src_summary.get("source"),
+            "path": self.path,
+            "format": self.src_summary.get("format", "-"),
+            "compression": self.src_summary.get("compression", "-"),
+            "memberCount": self.src_summary.get("entryCount", 0),
+            "uncompressedSize": self.src_summary.get("size", 0),
+            "links": self.src_summary.get("links", {"symlink": 0, "hardlink": 0}),
+            "specialFiles": self.src_summary.get("special", 0),
+            "distributionUnit": "member",
+            "distribution": self.dist,
+            "issues": [dict(e.to_json(), cls=_cls_of(e)) for e in events.of(CAT_FALLBACK)],
+            "unsafe": [dict(name.to_json(), reason=reason) for name, reason in self.unsafe_items],
+            "suggestedCommands": self.commands,
+            "suggestNotes": self.notes,
+        }
 
 
-# --------------------------------------------------------------------------
-# §12 rename
-# --------------------------------------------------------------------------
-class DirItem(object):
-    """一个目录项；rel 为遍历得到的原始完整相对路径（改名顺序与折叠的依据）。"""
-
-    __slots__ = ("parent", "name", "kind", "rel")
-
-    def __init__(self, parent, name, kind, rel=None):
-        self.parent = parent
-        self.name = name
-        self.kind = kind
-        self.rel = rel if rel is not None else (parent + b"/" + name.raw if parent else name.raw)
+def _cls_of(event):
+    return DUAL if event.code == FB_DUAL else UNKNOWN
 
 
-class RenameDecision(object):
-    """一条改名决策：rel 为原始完整路径，new_name 为新的 basename（None = 不改名）。"""
-
-    __slots__ = ("op", "parent", "kind", "rel", "new_name", "reason")
-
-    def __init__(self, op, parent, kind, rel, new_name=None, reason=None):
-        self.op = op
-        self.parent = parent
-        self.kind = kind
-        self.rel = rel
-        self.new_name = new_name
-        self.reason = reason
-
-    def target(self):
-        """本条目自身的最终路径（父目录若也改名，由执行层另行折叠）。"""
-        if self.new_name is None:
-            return self.rel
-        cut = self.rel.rfind(b"/")
-        prefix = self.rel[: cut + 1] if cut >= 0 else b""
-        return prefix + self.new_name
-
-
-RENAME_SKIP_TEXT = {
-    "skip-unresolved": "DUAL/UNKNOWN 无法消解",
-    "skip-encode": "目标编码无法表示",
-    "skip-cycle": "循环改名",
-    "skip-conflict": "目标名已被占用或撞名",
-}
-
-
-def plan_renames(items, to_encoding, from_encoding=None):
-    """rename 的纯冲突/环计划器（决策文档 §5.4：无 --force、无临时名中转）。
-
-    按目录分组判定同名冲突与环；DUAL 由 --from-encoding 消解，未消解的 DUAL/UNKNOWN
-    与目标编码无法表示的项一律跳过并报告。
-    """
-    by_dir = {}
-    for it in items:
-        by_dir.setdefault(it.parent, []).append(it)
-    decisions = []
-    for parent in sorted(by_dir):
-        group = sorted(by_dir[parent], key=lambda it: it.name.raw)
-        old_names = set(it.name.raw for it in group)
-        new_of = {}
-        info_of = {}
-        for it in group:
-            info = resolve_path(it.name.raw, None, from_encoding)
-            info_of[it.name.raw] = info
-            raw_new = _rename_target(info, to_encoding)
-            if raw_new is not None:
-                cut = raw_new.rfind(b"/")
-                if cut >= 0:
-                    raw_new = raw_new[cut + 1:]
-            new_of[it.name.raw] = raw_new
-        entries = []
-        for it in group:
-            new = new_of[it.name.raw]
-            if new is None or new == it.name.raw:
-                entries.append({"key": it.name.raw, "target": None})
-                continue
-            # 环：本项的目标是另一项的**当前**名字，而那一项自身也要改名。
-            partner = new_of.get(new) if new in old_names else None
-            is_cycle = partner is not None and partner != new
-            occupied = new in old_names and not is_cycle
-            entries.append({"key": it.name.raw, "target": new, "exists": occupied, "cycle": is_cycle, "cycleWith": new if is_cycle else None})
-        planned = dict((d.key, d) for d in ConflictPlanner().plan(entries))
-        for it in group:
-            info = info_of[it.name.raw]
-            new = new_of[it.name.raw]
-            decision = planned[it.name.raw]
-            if new is None:
-                op = "skip-unresolved" if info.unicode is None else "skip-encode"
-            elif new == it.name.raw:
-                op = "none"
-            elif decision.op in (OP_SKIP_DUPLICATE, OP_SKIP_EXISTS):
-                op = "skip-conflict"
-            elif decision.op == OP_SKIP_CYCLE:
-                op = "skip-cycle"
-            else:
-                op = "rename"
-            decisions.append(RenameDecision(op, parent, it.kind, it.rel, new if op == "rename" else None))
-    return decisions
-
-
-def _rename_target(info, to_encoding):
-    """目录项新名字的字节；None = 本项不改名（DUAL/UNKNOWN 未消解或目标编码表示不了）。"""
-    if info.cls == ASCII:
-        return info.raw
-    if info.unicode is None:
-        return None
-    try:
-        return info.unicode.encode(to_encoding)
-    except UnicodeEncodeError:
-        return None
-
-
-def _fold(path, dir_map):
-    """把路径按 dir_map（原路径 → 改名后路径）中最长的前缀替换。"""
-    for old in sorted(dir_map, key=len, reverse=True):
-        if path == old or path.startswith(old + b"/"):
-            return dir_map[old] + path[len(old):]
-    return path
-
-
-def rename_moves(decisions):
-    """把决策展开为实际文件系统移动（顺序即执行顺序），返回 [(src_rel, dst_rel, decision)]。
-
-    目录按深度降序改名（子目录先改、父目录后改）；文件/链接按已完成的目录改名折叠后的
-    路径移动。父目录被跳过的条目保持原地。
-    """
-    ordered = sorted(decisions, key=lambda d: (d.rel.count(b"/"), d.rel), reverse=True)
-    dir_map = {}
-    skipped_dirs = [d.rel for d in decisions if d.op not in ("rename", "none") and d.kind == "dir"]
-    moves = []
-    for d in ordered:
-        if d.op != "rename":
-            continue
-        if d.kind == "dir":
-            cut = d.rel.rfind(b"/")
-            parent = d.rel[:cut] if cut >= 0 else b""
-            moved_parent = _fold(parent, dir_map)
-            dst_rel = (moved_parent + b"/" if moved_parent else b"") + d.new_name
-            dir_map[d.rel] = dst_rel
-            if d.rel != dst_rel:
-                moves.append((d.rel, dst_rel, d))
-            continue
-        if any(d.rel.startswith(s_ + b"/") for s_ in skipped_dirs):
-            continue
-        cut = d.rel.rfind(b"/")
-        parent = d.rel[:cut] if cut >= 0 else b""
-        src_rel = d.rel
-        moved_parent = _fold(parent, dir_map)
-        dst_rel = (moved_parent + b"/" if moved_parent else b"") + d.new_name
-        if src_rel != dst_rel:
-            moves.append((src_rel, dst_rel, d))
-    return moves
-
-
-def execute_renames(root_b, decisions):
-    """执行改名（规则见 rename_moves）；返回 (renamed, failed)，失败项为 (decision, exc)。"""
-    renamed = []
-    failed = []
-    moves = rename_moves(decisions)
-    for src_rel, dst_rel, d in moves:
-        try:
-            dst = os.path.join(root_b, dst_rel)
-            existing = lstat_or_none(dst)
-            if existing is not None:
-                # v1.1 容错：目标是一个空目录（同名但不同字节的目录项）时先删除再改名
-                if stat.S_ISDIR(existing.st_mode) and not os.listdir(dst):
-                    os.rmdir(dst)
-                else:
-                    raise OSError(errno.EEXIST, "目标已存在")
-            os.rename(os.path.join(root_b, src_rel), dst)
-            renamed.append((src_rel, dst_rel))
-        except OSError as exc:
-            failed.append((d, exc))
-    return renamed, failed
-
-
-def cmd_rename(args, out):
-    to_encoding = check_encoding(args.to_encoding)
-    from_encoding = check_encoding(args.from_encoding)
-    require_posix("rename")
-    if not os.path.isdir(args.dir):
-        raise ArcError("dir-not-found", "目录不存在: %s" % args.dir, "检查路径是否正确", status="none")
-    root_b = os.fsencode(args.dir)
-    walker = TreeWalker(root_b, from_encoding=from_encoding)
-    items = [DirItem(e.parent, e.name, walker.rename_kind(e), e.rel) for e in walker.entries()]
-    decisions = plan_renames(items, to_encoding, from_encoding)
-    for d in decisions:
-        if d.op != "rename":
-            continue
-        src = os.path.join(root_b, d.rel)
-        dst = os.path.join(root_b, d.target())
-        s = lstat_or_none(src)
-        t = lstat_or_none(dst)
-        if t is not None and s is not None and (s.st_ino, s.st_dev) == (t.st_ino, t.st_dev):
-            d.op = "none"
-            d.new_name = None
-    planned = [(m[0], m[1]) for m in rename_moves(decisions)]
-    renamed = []
-    failed = []
-    if args.apply:
-        renamed, failed = execute_renames(root_b, decisions)
-    renamed_json = [{"from": Name(a).to_json(), "to": Name(b).to_json()} for a, b in renamed]
-    failed_json = [dict(Name(d.rel).to_json(), code="io-error", reason="%s: %s" % (type(exc).__name__, exc)) for d, exc in failed]
-    skipped_json = [dict(Name(d.rel).to_json(), code=d.op, reason=RENAME_SKIP_TEXT.get(d.op, d.op)) for d in decisions if d.op not in ("rename", "none")]
-    result = {
-        "applied": bool(args.apply),
-        "dir": args.dir,
-        "toEncoding": to_encoding,
-        "fromEncoding": from_encoding,
-        "renamed": renamed_json,
-        "planned": [{"from": Name(a).to_json(), "to": Name(b).to_json()} for a, b in planned],
-        "skipped": skipped_json,
-        "failed": failed_json,
-    }
-    r = TextReport(out)
-    if not args.apply:
-        r.line("改名（%d 项）" % len(planned))
-        for a, b in planned:
-            r.line("  %s  ->  %s" % (a.hex(), Name(b).view().text_for(to_encoding)))
-        for item in skipped_json:
-            r.line("  %s  跳过（%s）" % (item["rawHex"], RENAME_SKIP_TEXT.get(item["code"], item["code"])))
-        code = exit_code([], skipped_json, [])
-        finalize(result, code, written=False)
-        if code:
-            result["error"] = "存在无法安全改名的条目（冲突/环/无法消解）"
-            result["hint"] = "查看 skipped 清单；确认后用 --from-encoding 消解 DUAL"
-        if out.json_mode:
-            out.emit_json(result)
-        return code
-    code = exit_code(failed_json, skipped_json, [])
-    finalize(result, code, written=len(renamed_json))
-    if code:
-        result["error"] = "改名未完全成功（%d 个失败）" % len(failed_json) if code == 1 else "存在跳过项"
-        result["hint"] = "查看 failed / skipped 清单"
-    if out.json_mode:
-        out.emit_json(result)
-    r.line("改名 %d，失败 %d，跳过 %d" % (len(renamed_json), len(failed_json), len(skipped_json)))
-    return code
+for _cont in (_RenameCont, _RenameCont2):
+    for _name, _fn in vars(_cont).items():
+        if callable(_fn) and not _name.startswith("__"):
+            setattr(RenameOp, _name, _fn)
 
 
 # --------------------------------------------------------------------------
-# §13 CLI
+# §11 CLI（子命令只做参数校验 + 组装 Source 与 Operation + Flow.run）
 # --------------------------------------------------------------------------
 class _HexFmt(argparse.HelpFormatter):
     """保留标准消息 id，但以中文渲染的帮助格式化器。"""
@@ -2206,7 +2583,7 @@ def build_parser():
     _add_write_common(write)
 
     pi = sub.add_parser("inspect", parents=[common], formatter_class=_HexFmt, help="只读体检：格式、名字分布、安全风险、建议命令")
-    pi.add_argument("archive", help="归档路径（tar / tar.gz / tar.bz2 / tar.xz）")
+    pi.add_argument("path", help="归档文件或目录")
 
     pe = sub.add_parser("extract", parents=[write], formatter_class=_HexFmt, help="按目标编码解压（默认 dry-run；仅 POSIX）")
     pe.add_argument("archive", help="归档路径")
@@ -2227,6 +2604,110 @@ def build_parser():
     pr.add_argument("--to-encoding", required=True, help="目标编码：utf-8 或 gbk")
     pr.add_argument("--from-encoding", default=None, help="整条 DUAL 路径的源编码：utf-8 或 gbk（可选）")
     return p
+
+
+def _finalize_run(outcome, out):
+    """Flow 结果 -> JSON + 退出码（所有子命令共用一份）。"""
+    code = outcome.code
+    data = outcome.data
+    finalize(data, code, written=outcome.written)
+    if code == 1:
+        if outcome.aborted:
+            data["error"] = "运行已中止（%s）" % (outcome.abort_reason or "未提供原因")
+        else:
+            data["error"] = "未能完全成功（失败 %d，跳过 %d）" % (outcome.counts.get("failed", 0), outcome.counts.get("skipped", 0))
+        data["hint"] = "查看 failed / skipped / fallback 清单"
+    elif code == 2:
+        data["error"] = "存在回退项（原样字节）"
+        data["hint"] = "加 --from-encoding 消解 DUAL；encode 失败项只能保持原字节"
+    if out.json_mode:
+        out.emit_json(data)
+    return code
+
+
+def cmd_inspect(args, out):
+    path = args.path
+    if os.path.isdir(path):
+        op = InspectOp(path, "directory")
+    elif os.path.isfile(path):
+        op = InspectOp(path, "archive")
+    else:
+        raise ArcError("path-not-found", "路径不存在: %s" % path, "请确认路径是归档文件或目录", status="none")
+    outcome = inspect_run(path, op, out)
+    data = outcome.data
+    code = outcome.code
+    finalize(data, code, written=False)
+    if code:
+        data["status"] = "none"
+        if data.get("unsafe"):
+            data["error"] = "%d 个条目含不安全路径" % len(data["unsafe"])
+            data["hint"] = "该来源可能不可信；不要直接处理"
+        else:
+            data["error"] = "存在 DUAL/UNKNOWN 名字，需人工确认"
+            data["hint"] = "extract/rename 时这些路径将原样保留；可用 --from-encoding 消解 DUAL"
+    if out.json_mode:
+        out.emit_json(data)
+    return code
+
+
+def cmd_extract(args, out):
+    name_encoding = check_encoding(args.name_encoding)
+    from_encoding = check_encoding(args.from_encoding)
+    require_posix("extract")
+    source = ArchiveSource(args.archive)
+    return _finalize_run(Flow().run(source, ExtractOp(args.dest, name_encoding, from_encoding), out, apply=args.apply), out)
+
+
+def cmd_pack(args, out):
+    pax = args.pax == "on"
+    from_encoding = check_encoding(args.from_encoding)
+    if pax and from_encoding is None:
+        raise ArcError(
+            "from-encoding-required",
+            "--pax on 必须指定 --from-encoding",
+            "源文件名字节是 utf-8 还是 gbk？例如 --from-encoding gbk",
+            status="not-written",
+        )
+    require_posix("pack")
+    excludes = list(args.exclude or [])
+    if args.exclude_vcs:
+        excludes.extend(VCS_PATTERNS)
+    op = PackOp(args.archive, pax, from_encoding, excludes)
+    outcome, encoded = _run_pack(args.dir, excludes, op, out, apply=False)
+    if encoded:
+        for name, target in encoded:
+            line = "[ERROR] 无法按 %s 解码: %s" % (from_encoding, name.view().utf8)
+            if target is not None:
+                line += " -> %s" % target.utf8
+            out.info(line)
+        raise ArcError(
+            "encode-invalid",
+            "%d 个名字无法按 %s 解码，未生成归档" % (len(encoded), from_encoding),
+            "确认源编码（utf-8 或 gbk），或改用 --pax off 原样打包",
+            status="not-written",
+        )
+    if not args.apply:
+        if not out.json_mode:
+            pass
+        return _finalize_run(outcome, out)
+    # 预检已通过：真正写盘（重建 Source，保证两遍语义）
+    outcome2, _ = _run_pack(args.dir, excludes, op, out, apply=True)
+    return _finalize_run(outcome2, out)
+
+
+def _run_pack(root, excludes, op, out, apply):
+    source = DirSource(root, excludes)
+    op.encoded = []
+    outcome = Flow().run(source, op, out, apply=apply)
+    return outcome, list(op.encoded)
+
+
+def cmd_rename(args, out):
+    to_encoding = check_encoding(args.to_encoding)
+    from_encoding = check_encoding(args.from_encoding)
+    require_posix("rename")
+    source = DirSource(args.dir)
+    return _finalize_run(Flow().run(source, RenameOp(args.dir, to_encoding, from_encoding), out, apply=args.apply), out)
 
 
 HANDLERS = {"inspect": cmd_inspect, "extract": cmd_extract, "pack": cmd_pack, "rename": cmd_rename}

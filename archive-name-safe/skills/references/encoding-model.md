@@ -111,3 +111,11 @@ POSIX 上 `os.open` / `os.rename` / `os.scandir` / `os.symlink` 用 bytes 路径
 - 不出现逐字节转义（`\xNN`）、分段标签或「解不出」提示语；整条 UNKNOWN 且 PAX 兜底成功时，两种视图都采用 PAX 文本；
 - PAX 兜底成功时，两种视图都采用 PAX 解出的文本（name[] 只是不可读的占位）；
 - 输出统一 UTF-8（`reconfig_io`），与系统 locale 解耦。
+
+## 10. 来源无关的判定（v1.4）
+
+`extract`（来源=归档）、`rename` / `pack`（来源=目录）、`inspect`（两种来源）共用同一个转换器 `Converter` 与同一套分类：分类、转码、回退、展示都只依赖**名字的原始字节**，与名字来自 tar 成员还是目录项无关。
+
+- `ArchiveSource`：成员名 = `name[]` 原始字节（整条 UNKNOWN 时才用 PAX `path` 兜底）；`DirSource`：目录项名 = `os.scandir` 返回的原始字节。
+- 目录来源于数据上永远不含 `/`，因此「不安全路径」只有归档来源可能出现。
+- `inspect` 的 DUAL/UNKNOWN 判定与 `extract`/`rename` 同源（同样的 `resolve_path` 调用、同样的 `--from-encoding` 语义），所以「inspect 报 N 个 DUAL/UNKNOWN」等价于「不给 `--from-encoding` 时的回退项数」。
