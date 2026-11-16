@@ -31,7 +31,7 @@
 | `link-target-missing` | 1 | 硬链接目标不在归档中 | 归档可能不完整 |
 | `dir-not-found` | 1 | `pack` / `rename` 的目录参数不存在 | 检查路径 |
 | `path-not-found` | 1 | `inspect` 的路径既不是归档文件也不是目录 | 请确认路径是归档文件或目录 |
-| `inspect-readonly` | 1 | 对 inspect 操作调用执行阶段（内部约束） | — |
+| `empty-target` | 1 | 成员名规范化后为空（指代归档根本身），无法写入 | 该条目在归档中无实际意义；可忽略，或用 `arc inspect` 确认 |
 | `dest-unwritable` | 1 | 无法创建 `--dest` | 检查路径与权限 |
 | `io-error` | 1 | 列目录 / 读写文件失败 | 检查权限 |
 | `interrupted` | 130 | Ctrl+C | 未完成的写盘内容请人工检查（`status=partial`） |
@@ -64,8 +64,8 @@
 |---|---|---|
 | 跳过项 | `跳过项（N 个）` | `duplicate-target` / `target-exists` / `cycle` / `special-file` / `link-target-missing` / `link-target-skipped` / `not-a-directory` |
 | 回退项 | `回退项（N 个）` | `dual-unresolved` / `unknown` / `encode-failed` / `symlink-target` |
-| 无需处理 | `无需处理（N 个）` | 无码（rename 中编码已是目标编码） |
-| 失败项 | `失败项（N 个）` | `unsafe-path` / `collect-file-failed` / `io-error` |
+| 无需处理 | 仅汇总行 `无需处理    N`（v1.5.1 起不输出明细块） | 无码（rename 中编码已是目标编码） |
+| 失败项 | `失败项（N 个）` | `unsafe-path` / `collect-file-failed` / `io-error` / `empty-target` |
 
 回退项与跳过项的区别：回退项**整条原样保留且照常写盘 / 改名**，只是名字没有转码；跳过项**不执行任何动作**。
 
@@ -83,7 +83,7 @@
 ```
 
 - 决策文档 §7.1 规定的键 `ok/error/exitCode/hint` 始终保持；`status`、`code` 为向后兼容的扩展键。
-- 成功时 `ok: true`，各子命令输出各自的清单字段（key 为英文 camelCase）。v1.4 起统一为 `fallback[]`、`skipped[]`、`unchanged[]`、`failed[]`（元素结构一致：名字对象 + `code` + `reason`，冲突项另带 `conflictsWith`）；`counts` 汇总计数。`inspect` 增加 `source`（`archive` / `directory`）与 `path`。
+- 成功时 `ok: true`，各子命令输出各自的清单字段（key 为英文 camelCase）。v1.4 起统一为 `fallback[]`、`skipped[]`、`unchanged[]`、`failed[]`（元素结构一致：名字对象 + `code` + `reason`，冲突项另带 `conflictsWith`）；`counts` 汇总计数；`extract` 另有 `warnings[]`（目录/文件属性或清理失败，不阻塞）。`inspect` 增加 `source`（`archive` / `directory`）与 `path`。
 - **名字对象**：凡出现名字的清单项一律为 `{"rawHex": "...", "utf8": "...", "gbk": "..."}`（不再使用 `path` 字段）；`utf8`/`gbk` 为整条路径按该编码解码的结果，非法字节为替换字符 `U+FFFD`。
 - 原始字节一律用**小写十六进制、无分隔**字符串（`rawHex`）。
 - `--json` 时 stdout 只有一份 JSON；人眼信息与进度走 stderr。
