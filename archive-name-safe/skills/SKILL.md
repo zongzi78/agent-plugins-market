@@ -24,7 +24,7 @@ description: >-
 | 命令 | 作用 | 写盘 |
 |---|---|---|
 | `arc inspect <路径> [--json]` | 只读体检：**自动识别归档 / 目录**；格式、压缩、名字分布（按成员，ASCII/UTF-8/GBK/DUAL/UNKNOWN）、DUAL/UNKNOWN 明细、不安全路径、建议命令（归档→`arc extract`，目录→`arc rename`） | 否 |
-| `arc extract <archive> --dest <dir> --name-encoding <utf-8\|gbk> [--from-encoding <utf-8\|gbk>] [--apply]` | 按目标编码解压 | 仅 `--apply` |
+| `arc extract <archive> --dest <dir> --to-encoding <utf-8\|gbk> [--from-encoding <utf-8\|gbk>] [--apply]` | 按目标编码解压 | 仅 `--apply` |
 | `arc pack <dir> <archive> [--pax on\|off] [--from-encoding <enc>] [--exclude <pat>]... [--exclude-vcs] [--apply]` | 打包成 gzip tar | 仅 `--apply` |
 | `arc rename <dir> --to-encoding <utf-8\|gbk> [--from-encoding <enc>] [--apply]` | 目录内名字批量转码 | 仅 `--apply` |
 
@@ -37,7 +37,7 @@ description: >-
 ## 推荐工作流
 
 1. `arc inspect 包.tgz` —— 看名字分布与建议命令（有无 DUAL/UNKNOWN/不安全路径）。
-2. `arc extract 包.tgz --dest ./out --name-encoding gbk` —— dry-run，只看计划与回退项。
+2. `arc extract 包.tgz --dest ./out --to-encoding gbk` —— dry-run，只看计划与回退项。
 3. 确认后加 `--apply`。
 4. 若报告「DUAL 原样落盘」且你确定源就是 UTF-8：加 `--from-encoding utf-8` 再跑一次到**空目录**。
 
@@ -106,7 +106,8 @@ Windows 上请用 WSL 运行写盘类子命令。在 WSL 中，**目标目录与
 - 符号链接：相对目标随同名规则转码；绝对目标原样保留（指向包外）。`extract` 不允许写入目标目录之外：成员名自带 `..`、或目标路径的上级目录是符号链接时，都会直接报错。
 - 以 `tar -czf .` 打包的归档带有 `./` 根成员，`arc` 会把它当作解压根的 no-op 跳过。
 - 硬链接：延迟到最后按映射表恢复，目标先于/后于链接成员都正确。
-- `extract` / `rename` 遇到「目标名已被占用」、「两个名字改成同一个名字」或「互相改名」的环时一律列入**跳过项并继续**（exit 1），不做临时名中转、不覆盖；`rename` 跳过的是整棵子树。
+- `extract` / `rename` 遇到「目标名已被占用」、「两个名字改成同一个名字」或「互相改名」的环时一律列入**跳过项并继续**（exit 1），不做临时名中转、不覆盖。
+- **父目录剪枝（v1.6.0，仅 `extract`）**：两个成员转码后父目录同名时，保留先出现的整棵树；后出现的目录**连同其全部子项**一并跳过——这些子项既不写盘、也不逐条列入报表，只在跳过目录的明细里以「子树：N 项随此目录一并跳过」汇总。`rename` **不做**递归跳过：它只修正磁盘上已有名字，目录撞名时子项仍可在原目录内各自改名。
 - 路径规范化后为空的成员（如 `a/..`）判为失败项 `empty-target`（exit 1），不再并入 `unsafe-path` 的整包拒绝。
 - `extract` 的**中止**只发生在环境级故障：成员内容流损坏、IO 错误/权限/磁盘满、目标路径的上级目录是符号链接。此时报告会输出 `[ABORT]` 块（中断位置 / 已处理 / 未处理 / 原因），JSON 中 `failed` 非空、退出码 1。
 - `--apply` 的完成报告会逐条列出失败项、跳过项、回退项，并带**原始字节 hex**，便于定位。

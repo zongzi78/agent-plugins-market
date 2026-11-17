@@ -9,7 +9,7 @@
 - `gb18030` 几乎接受任何字节串（`'中文'.encode('utf-8').decode('gb18030')` 成功但错误），放进候选集会让判别力归零、UNKNOWN 永远为空。
 - 目标是中文 Windows / 中文 Linux 场景，UTF-8 / GBK 已覆盖全部实际情形。
 
-`--name-encoding`（目标编码）同样只接受 `utf-8` / `gbk`；`ascii` 无意义（ASCII 字节不可能被判为 DUAL）。
+`--to-encoding`（目标编码）同样只接受 `utf-8` / `gbk`；`ascii` 无意义（ASCII 字节不可能被判为 DUAL）。
 
 ## 2. 分类器 `classify(raw)`
 
@@ -93,7 +93,7 @@ POSIX 上 `os.open` / `os.rename` / `os.scandir` / `os.symlink` 用 bytes 路径
 |---|---|---|
 | 触发点 | 分类器：`utf-8` 与 `gbk` 都解不出 | 转码：解码成功，但 `text.encode(目标编码)` 抛 `UnicodeEncodeError` |
 | `inspect` 能看到吗 | 能（`issues[]`） | **不能**（inspect 不指定目标编码，不转码） |
-| 依赖 `--name-encoding` | 否 | 是（换成 utf-8 就可能成功） |
+| 依赖 `--to-encoding` | 否 | 是（换成 utf-8 就可能成功） |
 | 能否被 `--from-encoding` 救 | 不能 | 不能（只作用于 DUAL） |
 | 处理 | 原样字节 | 原样字节 |
 

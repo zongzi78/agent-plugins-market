@@ -37,7 +37,7 @@ import zlib
 # --------------------------------------------------------------------------
 # §1 常量
 # --------------------------------------------------------------------------
-ARC_VERSION = "1.5.1"
+ARC_VERSION = "1.6.0"
 NAME_ENCODINGS = ("utf-8", "gbk")
 _CHUNK = 1024 * 1024
 
@@ -401,6 +401,8 @@ class TextReport(object):
             self.out.info("    撞名对象：%s" % rview.raw.hex())
             self.out.info("      UTF-8：  %s" % view_text(rview.utf8))
             self.out.info("      GBK：    %s" % view_text(rview.gbk))
+        if event.pruned_count:   # v1.6.0：仅 > 0 时输出
+            self.out.info("    子树：    %d 项随此目录一并跳过" % event.pruned_count)
 
     def abort_block(self, processed, total, written, reason):
         """中止块（决策 v1.2 4.6）：中断的运行绝不能看起来像已完成。"""
@@ -1397,6 +1399,49 @@ class ConflictPlanner(object):
         return decisions
 
 
+def _blocked_owner(raw, skipped_dirs):
+    """raw 的严格祖先中最近的剪枝源下标；无则 None（v1.6.0）。
+
+    **必须在 raw 域匹配**：同 target 不同 raw 的两棵树（如 UTF-8 与 GBK 的同一中文名）
+    在 target 域会坍缩成同一个键，导致胜出树的后代被误剪。剪枝源以 raw 祖先段登记。
+    用 component tuple 精确匹配，不用字节前缀（`b"GBK"` 会误匹配 `b"GBK2"`）。
+    """
+    if not skipped_dirs:
+        return None
+    parts = [c for c in raw.split(b"/") if c not in (b"", b".")]
+    for k in range(len(parts) - 1, 0, -1):
+        owner = skipped_dirs.get(tuple(parts[:k]))
+        if owner is not None:
+            return owner
+    return None
+
+
+def _has_blocked_ancestor(raw, blocked):
+    """raw 的严格祖先是否落在 blocked 中（v1.6.0 执行期用）。"""
+    return _blocked_owner(raw, blocked) is not None
+
+
+def _dedupe_same_raw_dirs(remain, plan):
+    """同 target 且同 raw 的目录条目只留首个参与判定，其余按 process 处理（v1.6.0）。
+
+    同 raw 重复目录是「同一目录被列了两次」，不是冲突。其余条目必须用 setdefault
+    语义，避免把 `_judge_entry` 预置的 CAT_FALLBACK 降级为 CAT_PROCESS（E-1）。
+    """
+    seen = {}
+    out = []
+    for index, entry, conv in remain:
+        if entry.kind != "dir":
+            out.append((index, entry, conv))
+            continue
+        key = (conv.target, entry.raw)
+        if key in seen:
+            plan.items.setdefault(index, {"category": CAT_PROCESS})
+            continue
+        seen[key] = index
+        out.append((index, entry, conv))
+    return out
+
+
 def _excluded(rel_display, patterns):
     for pat in patterns:
         if fnmatch.fnmatchcase(rel_display, pat):
@@ -1421,14 +1466,15 @@ def _count_excluded(root_b, patterns):
 class Event(object):
     """一个条目级事件（决策 v1.4 4.1 / 5.3）。文案由报表层按 (category, code) 查 EVENT_TEXT。"""
 
-    __slots__ = ("category", "code", "name", "detail", "conflict_with")
+    __slots__ = ("category", "code", "name", "detail", "conflict_with", "pruned_count")
 
-    def __init__(self, category, code, name, detail="", conflict_with=None):
+    def __init__(self, category, code, name, detail="", conflict_with=None, pruned_count=None):
         self.category = category
         self.code = code
         self.name = name
         self.detail = detail
         self.conflict_with = conflict_with
+        self.pruned_count = pruned_count   # v1.6.0：被剪子项数；None = 不输出该键
 
     def to_json(self):
         item = self.name.to_json() if isinstance(self.name, Name) else dict(self.name)
@@ -1440,6 +1486,8 @@ class Event(object):
             item["conflictsWith"] = rival.to_json() if isinstance(rival, Name) else dict(rival)
         else:
             item["conflictsWith"] = None
+        if self.pruned_count is not None:
+            item["prunedCount"] = self.pruned_count
         return item
 
     def __repr__(self):
@@ -1720,22 +1768,24 @@ class _Plan(object):
 class ExtractOp(Operation):
     """解压：目标 = dest/转码后路径；动作 = 写入文件/目录/链接（决策 v1.4 4.3）。"""
 
-    def __init__(self, dest, name_encoding, from_encoding=None):
+    def __init__(self, dest, to_encoding, from_encoding=None):
         Operation.__init__(self)
         self.dest = dest
-        self.name_encoding = name_encoding
+        self.to_encoding = to_encoding
         self.from_encoding = from_encoding
-        self.converter = Converter(name_encoding, from_encoding)
+        self.converter = Converter(to_encoding, from_encoding)
         self.dest_b = os.fsencode(dest)
         self.created_dest = False
         self._dir_attrs = []
+        self._blocked = None        # v1.6.0：执行期阻塞预扫缓存（prepare_execute 填充）
+        self.written_dirs = 0       # v1.6.0：成功建成的目录数（不写入 JSON）
 
     # ---- 报表 ----
     def header(self, apply):
         note = "（--from-encoding %s）" % self.from_encoding if self.from_encoding else "（未指定 --from-encoding：DUAL/UNKNOWN 原样保留）"
         return (
             "解压（--apply）" if apply else "解压计划（dry-run；加 --apply 才写盘）",
-            [("目标目录", self.dest), ("目标编码", "%s%s" % (self.name_encoding, note))],
+            [("目标目录", self.dest), ("目标编码", "%s%s" % (self.to_encoding, note))],
         )
 
     def summary(self, source, outcome, apply):
@@ -1745,7 +1795,22 @@ class ExtractOp(Operation):
         return ("解压中止" if outcome.aborted else "解压完成"), _footer_rows(outcome, self.written, "已写入", dup=False)
 
     def counts(self, events, exec_events):
-        return dict(Operation.counts(self, events, exec_events), written=self.written)
+        """v1.6.0：新增 process / pruned（failed 由基类提供）。"""
+        return dict(Operation.counts(self, events, exec_events), written=self.written,
+                    process=self._count_process(), pruned=self._count_pruned())
+
+    def _count_process(self):
+        plan = self.last_plan
+        if plan is None:
+            return 0
+        return sum(1 for item in plan.items.values()
+                   if item["category"] == CAT_PROCESS or item.get("process"))
+
+    def _count_pruned(self):
+        plan = self.last_plan
+        if plan is None:
+            return 0
+        return sum(item.get("pruned_count") or 0 for item in plan.items.values())
 
     # ---- 判定（纯：不写盘，只 lstat 预判目标是否存在）----
     def plan(self, entries, source):
@@ -1767,13 +1832,17 @@ class ExtractOp(Operation):
             if item is None:
                 convs.append((index, entry, plan.meta["convs"][index]))
         self._judge_conflicts(convs, plan)
+        pruned_keys = set(p[0] for p in plan.meta["pruned"])
         bag = EventBag()
         for index, entry in enumerate(entries):
+            if index in pruned_keys:
+                continue  # v1.6.0：被剪成员不产生事件，数量记在剪枝源事件的 pruned_count 上
             item = plan.items[index]
             if item["category"] == CAT_PROCESS:
                 bag.add(Event(CAT_PROCESS, None, entry.name))
             else:
-                bag.add(Event(item["category"], item["code"], entry.name, item.get("detail", ""), item.get("conflict_with")))
+                bag.add(Event(item["category"], item["code"], entry.name, item.get("detail", ""),
+                              item.get("conflict_with"), pruned_count=item.get("pruned_count")))
         self.last_plan = plan
         return bag
 
@@ -1799,30 +1868,116 @@ class ExtractOp(Operation):
         return None
 
     def _judge_conflicts(self, convs, plan):
-        entries = plan.meta["entries"] if "entries" in plan.meta else None
-        conflicts = []
-        for index, entry, conv in convs:
-            exists = False
-            if entry.kind not in ("dir", "special"):
-                exists = _target_taken(self.dest_b, conv.target)
-            conflicts.append({"key": index, "target": conv.target, "exists": exists})
-        name_of = dict((c[0], c[1].name) for c in convs)
-        for decision in ConflictPlanner().plan(conflicts):
-            current = plan.items.get(decision.key)
-            if decision.op == OP_WRITE:
-                if current is None:
-                    plan.items[decision.key] = {"category": CAT_PROCESS}
+        """按规范化 target 深度分层推进的冲突判定（v1.6.0：父目录剪枝）。
+
+        第 d 层全部判定完后才进入 d+1 层：被 skip 的目录成为剪枝源，其整棵子树不再参与判定、
+        不产生事件，只把数量累加到剪枝源事件的 pruned_count 上。
+        """
+        skipped_dirs = plan.meta.setdefault("skipped_dirs", {})   # component tuple -> owner index
+        pruned = plan.meta.setdefault("pruned", [])               # [(index, owner index)]
+        layers = {}
+        for item in convs:
+            layers.setdefault(item[2].target.count(b"/"), []).append(item)
+
+        for depth in sorted(layers):
+            layer = layers[depth]
+            remain = []
+            for index, entry, conv in layer:
+                owner = _blocked_owner(entry.raw, skipped_dirs)
+                if owner is None:
+                    remain.append((index, entry, conv))
+                else:
+                    pruned.append((index, owner))
+                    raw = entry.raw
+                    if raw in plan.meta["link_to"]:
+                        plan.meta["link_to"][raw] = None   # E-2：被剪成员不得成为硬链接源
+            if not remain:
                 continue
-            rival = name_of.get(decision.conflicts_with)
-            plan.items[decision.key] = {"category": CAT_SKIP, "code": decision.reason, "conflict_with": rival}
-            plan.items[decision.key].pop("process", None)
-            raw = name_of[decision.key].raw
-            if raw in plan.meta["link_to"]:
-                plan.meta["link_to"][raw] = None
-        for index, _entry, _conv in convs:
-            plan.items.setdefault(index, {"category": CAT_PROCESS})
+            remain = _dedupe_same_raw_dirs(remain, plan)
+            conflicts = []
+            for index, entry, conv in remain:
+                exists = False
+                if entry.kind not in ("dir", "special"):
+                    exists = _target_taken(self.dest_b, conv.target)
+                conflicts.append({"key": index, "target": conv.target, "exists": exists})
+            name_of = dict((c[0], c[1].name) for c in remain)
+            kind_of = dict((c[0], c[1].kind) for c in remain)
+            for decision in ConflictPlanner().plan(conflicts):
+                current = plan.items.get(decision.key)
+                if decision.op == OP_WRITE:
+                    if current is None:
+                        plan.items[decision.key] = {"category": CAT_PROCESS}
+                    continue
+                rival = name_of.get(decision.conflicts_with)
+                plan.items[decision.key] = {
+                    "category": CAT_SKIP, "code": decision.reason, "conflict_with": rival,
+                    "pruned_count": 0,
+                }
+                plan.items[decision.key].pop("process", None)
+                raw = name_of[decision.key].raw
+                if raw in plan.meta["link_to"]:
+                    plan.meta["link_to"][raw] = None
+                if kind_of[decision.key] == "dir":
+                    _parts = [c for c in name_of[decision.key].raw.split(b"/") if c not in (b"", b".")]
+                    skipped_dirs[tuple(_parts)] = decision.key
+            for index, _entry, _conv in remain:
+                plan.items.setdefault(index, {"category": CAT_PROCESS})
+
+        for index, owner in pruned:
+            plan.items[owner]["pruned_count"] = plan.items[owner].get("pruned_count", 0) + 1
 
     # ---- 执行（apply）----
+    def prepare_execute(self, entries):
+        """v1.6.0：执行期阻塞预扫（幂等）。由 todo_count 与 execute 共用，保证只扫一次。"""
+        if self._blocked is None:
+            self._blocked = self._prescan_blocked(entries)
+        return self._blocked
+
+    def _prescan_blocked(self, entries):
+        """dest 下已被**普通文件**占住的目录 target -> 条目下标（v1.6.0 / D-1b）。
+
+        只认 S_ISREG：符号链接仍交给 walk_path_is_plain 的既有分支（保持 1.5.1 语义）。
+        """
+        plan = self.last_plan
+        blocked = {}
+        if plan is None:
+            return blocked
+        for index, entry in enumerate(entries):
+            if entry.kind != "dir":
+                continue
+            item = plan.items.get(index)
+            if item is None or not (item["category"] == CAT_PROCESS or item.get("process")):
+                continue
+            st = lstat_or_none(join_b(self.dest_b, plan.meta["convs"][index].target))
+            if st is not None and stat.S_ISREG(st.st_mode):
+                _p = [c for c in entry.raw.split(b"/") if c not in (b"", b".")]
+                blocked[tuple(_p)] = index
+        return blocked
+
+    def _writable_index(self, entries):
+        """参与写盘的条目下标集合（process + 需写盘的回退项），排除被剪与被阻塞后代。"""
+        plan = self.last_plan
+        pruned_keys = set(p[0] for p in plan.meta["pruned"])
+        blocked = self._blocked or {}
+        out = set()
+        for index, item in plan.items.items():
+            if index in pruned_keys:
+                continue
+            if not (item["category"] == CAT_PROCESS or item.get("process")):
+                continue
+            if _has_blocked_ancestor(entries[index].raw, blocked):
+                continue   # 严格祖先被阻塞：不写不报；被阻塞目录自身仍参与（产出 E_NOT_DIR）
+            out.add(index)
+        return out
+
+    def todo_count(self, entries, events):
+        """v1.6.0：覆盖基类，分母排除被剪成员与被阻塞目录的严格后代。"""
+        plan = self.last_plan
+        if plan is None:
+            return len(events.of(CAT_PROCESS))
+        self.prepare_execute(entries)
+        return len(self._writable_index(entries))
+
     def execute(self, entries, events, progress):
         """五轮写盘（目录 -> 文件 -> 符号链接 -> 硬链接 -> 特殊）；只写进度，不输出逐条结果。"""
         plan = self.last_plan
@@ -1836,9 +1991,31 @@ class ExtractOp(Operation):
             except OSError as exc:
                 raise ArcError("dest-unwritable", "无法创建目标目录 %s: %s" % (self.dest, exc), "检查路径与权限", status="not-written")
         processed = done = 0
+        self.prepare_execute(entries)
+        writable = self._writable_index(entries)
+        blocked = self._blocked or {}
+        deferred_prune = {}   # 被阻塞目录 -> 计入的后代数（写盘结束后同步到事件）
+        # v1.6.0：被阻塞目录的严格后代不写不报，数量计入该目录事件的 pruned_count
+        if blocked:
+            pruned_keys = set(p[0] for p in plan.meta["pruned"])
+            by_raw = dict((e.name.raw, e) for e in events.events if isinstance(e.name, Name))
+            exec_by_raw = dict((e.name.raw, e) for e in out_bag.events if isinstance(e.name, Name))
+            for index, item in plan.items.items():
+                if index not in blocked.values():
+                    continue
+                n = 0
+                for j in range(len(entries)):
+                    if j in pruned_keys or j == index:
+                        continue
+                    if _has_blocked_ancestor(entries[j].raw, blocked):
+                        n += 1
+                if not n:
+                    continue
+                item["pruned_count"] = (item.get("pruned_count") or 0) + n
+                deferred_prune[index] = item["pruned_count"]
         # 按 KIND_ORDER 分轮：目录先建，链接后补，保证父目录存在
         todo = [(i, e) for kind in KIND_ORDER for i, e in enumerate(entries)
-                if e.kind == kind and (plan.items[i]["category"] == CAT_PROCESS or plan.items[i].get("process"))]
+                if e.kind == kind and i in writable]
         try:
             for index, entry in todo:
                 if self.aborted:
@@ -1865,6 +2042,7 @@ class ExtractOp(Operation):
                     break
                 if got == "dir":
                     self._dir_attrs.append((target, entry))
+                    self.written_dirs += 1
                 elif got != "special":
                     self.written += 1
                     done += 1
@@ -1884,6 +2062,14 @@ class ExtractOp(Operation):
                 os.rmdir(dest_b)
             except OSError:
                 self.warnings.append({"rawHex": dest_b.hex(), "utf8": dest_b.decode("utf-8", "replace"), "gbk": dest_b.decode("gbk", "replace"), "reason": "rmdir-failed"})
+        if deferred_prune:
+            plan_ev = dict((e.name.raw, e) for e in events.events if isinstance(e.name, Name))
+            exec_ev = dict((e.name.raw, e) for e in out_bag.events if isinstance(e.name, Name))
+            for index, n in deferred_prune.items():
+                raw = entries[index].raw
+                ev = exec_ev.get(raw) or plan_ev.get(raw)   # 执行期事件优先（E_NOT_DIR 在此）
+                if ev is not None:
+                    ev.pruned_count = n
         self.processed = processed
         return out_bag
 
@@ -1948,18 +2134,24 @@ class ExtractOp(Operation):
     def json_data(self, source, outcome, applied):
         c = _count_events([outcome.events, outcome.exec_events])
         dist = count_members([e.name for e in outcome.entries])
+        counts = {
+            "members": outcome.total,
+            "fallback": c[CAT_FALLBACK],
+            "skipped": c[CAT_SKIP],
+            "unchanged": c[CAT_UNCHANGED],
+            "written": self.written,
+            "failed": c[CAT_FAIL],
+            "pruned": self._count_pruned(),
+        }
+        if not applied:
+            # v1.6.0：process 只在 dry-run 有意义；apply 后由 written / skipped / failed 取代
+            counts["process"] = self._count_process()
         return {
             "applied": applied,
             "dest": self.dest,
-            "nameEncoding": self.name_encoding,
+            "toEncoding": self.to_encoding,
             "fromEncoding": self.from_encoding,
-            "counts": {
-                "members": outcome.total,
-                "fallback": c[CAT_FALLBACK],
-                "skipped": c[CAT_SKIP],
-                "unchanged": c[CAT_UNCHANGED],
-                "written": self.written,
-            },
+            "counts": counts,
             "distributionUnit": "member",
             "distribution": dist,
             "fallback": [e.to_json() for e in _event_list(outcome.events, outcome.exec_events, CAT_FALLBACK)],
@@ -2318,7 +2510,7 @@ SUGGEST_LABEL = {"gbk": "目标机器为 GBK", "utf-8": "目标机器为 UTF-8"}
 
 def _encode_cmd(path, verb, target, src=None):
     if verb == "extract":
-        cmd = "arc extract %s --dest ./out --name-encoding %s" % (path, target)
+        cmd = "arc extract %s --dest ./out --to-encoding %s" % (path, target)
     else:
         cmd = "arc rename %s --to-encoding %s" % (path, target)
     if src is not None:
@@ -2510,7 +2702,7 @@ def build_parser():
     pe = sub.add_parser("extract", parents=[write], formatter_class=_HexFmt, help="按目标编码解压（默认 dry-run；仅 POSIX）")
     pe.add_argument("archive", help="归档路径")
     pe.add_argument("--dest", required=True, help="解压目标目录")
-    pe.add_argument("--name-encoding", required=True, help="目标编码：utf-8 或 gbk")
+    pe.add_argument("--to-encoding", required=True, help="目标编码：utf-8 或 gbk")
     pe.add_argument("--from-encoding", default=None, help="整条 DUAL 路径的源编码：utf-8 或 gbk（可选）")
 
     pp = sub.add_parser("pack", parents=[write], formatter_class=_HexFmt, help="打包目录（默认 dry-run；仅 POSIX）")
@@ -2584,9 +2776,9 @@ def _prepare_write(args, subcmd, *names):
 
 
 def cmd_extract(args, out):
-    name_encoding, from_encoding = _prepare_write(args, "extract", "name_encoding", "from_encoding")
+    to_encoding, from_encoding = _prepare_write(args, "extract", "to_encoding", "from_encoding")
     source = ArchiveSource(args.archive)
-    op = ExtractOp(args.dest, name_encoding, from_encoding)
+    op = ExtractOp(args.dest, to_encoding, from_encoding)
     outcome = Flow().run(source, op, out, apply=args.apply)
     return _finish(op, outcome, out)
 

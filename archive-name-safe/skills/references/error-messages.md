@@ -87,8 +87,19 @@
 - **名字对象**：凡出现名字的清单项一律为 `{"rawHex": "...", "utf8": "...", "gbk": "..."}`（不再使用 `path` 字段）；`utf8`/`gbk` 为整条路径按该编码解码的结果，非法字节为替换字符 `U+FFFD`。
 - 原始字节一律用**小写十六进制、无分隔**字符串（`rawHex`）。
 - `--json` 时 stdout 只有一份 JSON；人眼信息与进度走 stderr。
+- **v1.6.0 起 `extract` 的变更**：目标编码键为 `toEncoding`（原 `nameEncoding`，工具未发布故直接更名）；`counts` 新增 `failed` / `process` / `pruned`；每个**跳过目录**事件带 `prunedCount`（整数，无被剪子项时为 0）。`rename` / `pack` / `inspect` 的 JSON 契约不变（不含 `prunedCount`）。
+- `extract` 的 `counts` 恒等式：dry-run 为 `members == process + skipped + failed + pruned`；`--apply` 后为 `members == written + 本目录数 + skipped + failed + pruned`（`written` 只计文件与链接，不含目录）。
 
-## 5. 示例（文本模式）
+## 5. 跳过项口径对照（两命令不可直接对照数字）
+
+| 事件码 | 两命令均可能产出 | 比较对象 |
+|---|---|---|
+| `duplicate-target` | **两命令均可能** | 转码后目标相同：`extract` 比整条 target（归档内自撞，含不同编码的同名目录/文件）；`rename` 比同目录内的 basename |
+| `target-exists` | **两命令均可能** | 目标已被占用：`extract` 是 `--dest` 下已存在；`rename` 是磁盘同目录已存在 |
+
+两者数量天然不同，不可直接相加或对照。`extract` 另会把「被跳过目录的全部子项」折叠进该目录事件的 `prunedCount`，因此其「跳过项」数通常远小于成员级冲突数。
+
+## 6. 示例（文本模式）
 
 ```
 [ERROR] 归档包含 1 个不安全路径（父目录引用 / 绝对路径 / 规范化后越出目标目录），已拒绝解压，未写入任何文件
