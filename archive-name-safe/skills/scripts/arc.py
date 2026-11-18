@@ -32,12 +32,13 @@ import shutil
 import stat
 import sys
 import tarfile
+import time
 import zlib
 
 # --------------------------------------------------------------------------
 # §1 常量
 # --------------------------------------------------------------------------
-ARC_VERSION = "1.6.0"
+ARC_VERSION = "1.7.0"
 NAME_ENCODINGS = ("utf-8", "gbk")
 _CHUNK = 1024 * 1024
 
@@ -213,6 +214,15 @@ def err_text(value):
         return render_bytes(os.fsencode(str(value)))
 
 
+def _os_detail(exc):
+    """v1.7.0 D-21：OSError 的 detail = 类型 + errno + 系统消息（不携带路径 repr）。"""
+    err = getattr(exc, "errno", None)
+    msg = getattr(exc, "strerror", None)
+    if err is None or not msg:
+        return type(exc).__name__
+    return "%s: [Errno %d] %s" % (type(exc).__name__, err, msg)
+
+
 def view_text(text):
     """视图文本：整条解码结果原样输出（非法字节已由 render_view 替换为 U+FFFD）。"""
     return "" if text is None else text
@@ -277,44 +287,68 @@ def _isatty(stream):
 
 
 class Progress(object):
-    """stderr 单行原地刷新的进度；仅 TTY、非 JSON 时启用。
+    """stderr 单行原地刷新的进度；仅 TTY、非 JSON 时启用（D-1）。
 
-    决策 v1.4 4.4：所有子命令统一「加载中 N/T」->「处理中 N/M」两个阶段。
-    有分母时按 1% 节流并保证末次刷新；分母未知时按 tick() 计数（兼容保留）。
-    取消 v1.2/v1.3 的「成员数 > 1000 才显示」限制：分母已知，任何规模都能给出真进度。
+    分母语义（D-2/D-3/D-4）：
+      - total > 0   ：有分母，按「每 1% 边界 + 100ms 下限」节流，末帧必刷；
+      - total is None：无分母（归档扫描段），仅按 100ms 节流；
+      - total <= 0  ：不刷新、也不输出静态总结行。
+    非 TTY（管道 / 日志）时不画进度，只在 done() 输出一行静态总结（D-6）。
     """
 
-    def __init__(self, total, out, enabled=True, label="处理中"):
+    def __init__(self, total, out, label="处理中", fmt=None, static_summary=None):
         self.total = total
+        self.out = out
         self.label = label
-        self.enabled = enabled and not out.json_mode and _isatty(sys.stderr)
-        self._last = 0
+        self.static_summary = static_summary
+        self.fmt = fmt
+        self.enabled = out is not None and not out.json_mode and _isatty(sys.stderr)
+        self._min_interval = 0.1
+        self._last_pct = -1
+        self._last_time = 0.0
         self._dirty = False
 
-    def tick(self):
-        """分母未知时的计数推进。"""
-        if not self.enabled:
-            return
-        self._last += 1
-        if self._last % 500 == 0:
-            sys.stderr.write("\r%s %d" % (self.label, self._last))
-            sys.stderr.flush()
-            self._dirty = True
+    def _text(self, i):
+        if self.fmt is not None:
+            return self.fmt(i)
+        return "%s %d/%d" % (self.label, i, self.total)
 
     def update(self, i, extra=""):
         if not self.enabled:
             return
-        if self.total is None:
-            return self.tick()
-        step = max(1, self.total // 100)
-        if i == self.total or i - self._last >= step:
-            sys.stderr.write("\r%s %d/%d %s" % (self.label, i, self.total, extra))
-            sys.stderr.flush()
-            self._last = i
-            self._dirty = True
+        if self.total is not None and self.total <= 0:
+            return
+        now = time.monotonic()
+        final = self.total is not None and i >= self.total
+        pct = -1 if self.total is None else (i * 100 // self.total)
+        if not final:
+            if now - self._last_time < self._min_interval:
+                return
+            if self.total is not None and pct <= self._last_pct:
+                return
+        sys.stderr.write("\r" + self._text(i))
+        sys.stderr.flush()
+        self._last_pct = pct
+        self._last_time = now
+        self._dirty = True
+
+    def switch(self, fmt):
+        """阶段切换：换文案并立即刷新一次（不参与进度节流与序列，v1.7.0）。"""
+        self.fmt = fmt
+        if not self.enabled:
+            return
+        sys.stderr.write("\r" + self._text(0))
+        sys.stderr.flush()
+        self._dirty = True
 
     def done(self):
-        if self.enabled and self._dirty:
+        if not self.enabled:
+            if (self.out is not None and not self.out.json_mode
+                    and self.static_summary and self.total != 0):
+                sys.stderr.write(self.static_summary + "\n")
+                sys.stderr.flush()
+            return
+        if self._dirty:
             sys.stderr.write("\n")
             sys.stderr.flush()
             self._dirty = False
@@ -826,7 +860,10 @@ def _invalid(path, detail, hint="确认文件完整；本工具只支持 tar / t
 
 
 def scan_raw(path, progress=None):
-    """从原始头还原 name[] 字节、链接目标与原始格式；progress 为可选进度对象。"""
+    """从原始头还原 name[] 字节、链接目标与原始格式；progress 为可选进度对象。
+
+    v1.7.0：progress 按**已消费的原始字节**推进（无分母，D-2 ①）。
+    """
     scan = RawScan()
     pending = {}
     long_name = None
@@ -838,14 +875,18 @@ def scan_raw(path, progress=None):
     comp = detect_compression(path)
     if comp == "zstd":
         raise _invalid(path, "不支持的压缩格式 zstd", "先用外部工具解成 tar 后再试")
+    consumed = 0
     try:
         with _open_raw_stream(path) as f:
             while True:
                 header = f.read(512)
                 if len(header) < 512:
+                    if progress is not None:
+                        progress.update(consumed + len(header))
                     break
+                consumed += len(header)
                 if progress is not None:
-                    progress.tick()
+                    progress.update(consumed)
                 if header == b"\x00" * 512:
                     continue
                 if not _checksum_ok(header):
@@ -871,16 +912,25 @@ def scan_raw(path, progress=None):
                         pending.update(recs)
                         saw_pax_ext = True
                     f.seek(aligned)
+                    consumed = aligned
+                    if progress is not None:
+                        progress.update(consumed)
                     continue
                 if typeflag == b"L":
                     long_name = _nul_field(f.read(size))
                     saw_gnu_ext = True
                     f.seek(aligned)
+                    consumed = aligned
+                    if progress is not None:
+                        progress.update(consumed)
                     continue
                 if typeflag == b"K":
                     long_link = _nul_field(f.read(size))
                     saw_gnu_ext = True
                     f.seek(aligned)
+                    consumed = aligned
+                    if progress is not None:
+                        progress.update(consumed)
                     continue
                 scan.names.append(long_name if long_name is not None else name)
                 scan.links.append(long_link if long_link is not None else link)
@@ -890,6 +940,9 @@ def scan_raw(path, progress=None):
                 long_link = None
                 pending = {}
                 f.seek(aligned)
+                consumed = aligned
+                if progress is not None:
+                    progress.update(consumed)
     except ArcError:
         raise
     except (OSError, EOFError) as exc:
@@ -1079,6 +1132,7 @@ class Source(object):
     """
 
     label = "source"
+    progress_done = False      # v1.7.0：子类若已自行完成加载进度，则 load_entries 不再重复
 
     def count(self, progress=None):
         raise NotImplementedError
@@ -1116,21 +1170,42 @@ class Source(object):
         pass
 
 
+def _close_quietly(tf):
+    """关闭归档对象；`node` 可能是 None（扫描阶段即失败，归档尚未打开）。"""
+    if tf is not None:
+        try:
+            tf.close()
+        except Exception:
+            pass
+
+
 class ArchiveSource(Source):
     """归档来源：成员枚举、原始名字节、成员内容读取（决策 v1.4 4.2）。"""
 
     label = "archive"
 
-    def __init__(self, path):
+    progress_done = True      # v1.7.0：加载进度在本类构造期完成
+
+    def __init__(self, path, out=None):
         self.path = path
         if not os.path.isfile(path):
             raise ArcError("archive-not-found", "归档不存在: %s" % path, "检查路径是否正确，或使用绝对路径", status="none")
-        self.scan = scan_raw(path)
-        self.tf = open_archive(path)
+        self.tf = None
+        self._scan_prog = None
+        self._member_prog = None
+        prog = None
         try:
+            if out is not None:
+                # 扫描段（第一遍流式读）与成员表读取共用同一个进度序列，保证单调
+                self._scan_prog = Progress(None, out, label="扫描中", fmt=lambda i: "扫描中 %.1f MB" % (i / 1048576.0))
+            self.scan = scan_raw(path, self._scan_prog)
+            self.tf = open_archive(path)
+            if out is not None:
+                # 第二遍（getmembers）无法逐条推进：以「阶段切换」方式刷新同一实例（不计入进度序列）
+                self._scan_prog.switch(lambda i: "扫描中 读取成员表…")
             self.members = iter_members(self.tf, self.scan)
         except (tarfile.TarError, EOFError, OSError, UnicodeError) as exc:
-            self.tf.close()
+            _close_quietly(self.tf)
             raise ArcError(
                 "archive-invalid",
                 "归档成员完整性校验失败（%s）: %s" % (type(exc).__name__, path),
@@ -1138,8 +1213,13 @@ class ArchiveSource(Source):
                 status="not-written",
             )
         except Exception:
-            self.tf.close()
+            _close_quietly(self.tf)
             raise
+        finally:
+            if self._scan_prog is not None:
+                self._scan_prog.done()
+            if self._member_prog is not None:
+                self._member_prog.done()
         # 空归档：inspect 视为「空来源（无需处理）」，extract 由 Operation 层拒绝（决策 v1.3 / v1.4）
         self.empty = not self.members
         self._entries = [
@@ -1147,11 +1227,23 @@ class ArchiveSource(Source):
             for m in self.members
             if not is_root_member(m.name_raw)
         ]
-        self._precheck()
+        try:
+            if out is not None:
+                prog = Progress(len(self._entries), out, label="加载中",
+                                static_summary="加载完成 %d 个成员" % len(self._entries))
+            self._precheck(prog)
+        finally:
+            if prog is not None:
+                prog.done()
 
-    def _precheck(self):
-        """读取预检（决策 v1.4 D-5）：成员内容读不出来时整体失败，绝不假装完成。"""
-        for entry in self._entries:
+    def _precheck(self, progress=None):
+        """读取预检（决策 v1.4 D-5）：成员内容读不出来时整体失败，绝不假装完成。
+
+        v1.7.0：进度按**全部条目**推进（分母 = len(self._entries)）。
+        """
+        for i, entry in enumerate(self._entries):
+            if progress is not None:
+                progress.update(i + 1)
             if entry.kind != "file":
                 continue
             try:
@@ -1548,9 +1640,15 @@ class Outcome(object):
 
 
 def load_entries(source, out):
-    """加载阶段（决策 v1.4 4.4）：始终两遍 —— 先 count 得到分母，再正式遍历。"""
-    total = source.count(Progress(None, out, label="加载中"))
-    prog = Progress(total, out, label="加载中")
+    """加载阶段（决策 v1.4 4.4 / v1.7.0 D-2）。
+
+    归档来源在构造期已完成逐条加载进度（progress_done），此处不再重复建实例；
+    目录来源保持两遍结构：先 count 得分母，再 load 第二遍推进进度。
+    """
+    if getattr(source, "progress_done", None) is True:
+        return len(getattr(source, "_entries", ())), source.load(None)
+    total = source.count(None)
+    prog = Progress(total, out, label="加载中", static_summary="加载完成 %d 个条目" % total)
     entries = source.load(prog)
     prog.done()
     return total, entries
@@ -1562,12 +1660,15 @@ class Flow(object):
     加载 -> 判定 -> 报表 ->（apply 时）执行 -> 报表；每个阶段一个方法，run 只做编排。
     """
 
-    def run(self, source, op, out, apply):
+    def run(self, source, op, out, apply, defer_header=False):
+        """defer_header=True：调用方（cmd_*）已输出过 header，不再重复（v1.7.0 T0）。"""
         outcome = Outcome()
         report = TextReport(out)
         try:
+            if not defer_header and not out.json_mode:
+                report.header_block(*op.header(apply))
             self._load(source, op, out, outcome, report, apply)
-            self._plan(source, op, out, outcome, report)
+            self._plan(source, op, out, outcome, report, apply)
             outcome.counts = op.counts(outcome.events, None)
             if not apply:
                 return outcome
@@ -1577,16 +1678,22 @@ class Flow(object):
             source.close()
 
     def _load(self, source, op, out, outcome, report, apply):
-        if not out.json_mode:
-            report.header_block(*op.header(apply))
         outcome.total, outcome.entries = load_entries(source, out)
         outcome.source_summary = source.summary()
 
-    def _plan(self, source, op, out, outcome, report):
+    def _plan(self, source, op, out, outcome, report, apply=False):
         outcome.events = op.plan(outcome.entries, source)
         outcome.warnings = list(op.warnings)
         outcome.code = op.result_code(outcome.events, None)
         outcome.data = op.json_data(source, outcome, applied=False)
+        if apply:
+            # v1.7.0 D-8：apply 不重复输出 dry-run 的判定汇总；
+            # 执行前拦截（不安全路径）仍然生效（D-9）
+            if not out.json_mode and op.should_guard:
+                self._guard_unsafe(outcome)
+            elif out.json_mode and op.should_guard:
+                self._guard_unsafe(outcome)
+            return
         if out.json_mode:
             # inspect 只读：不安全路径是其报告内容的一部分，不拦截
             if op.should_guard:
@@ -1613,7 +1720,8 @@ class Flow(object):
             )
 
     def _execute(self, source, op, out, outcome, report):
-        prog = Progress(op.todo_count(outcome.entries, outcome.events), out, label="处理中")
+        total = op.todo_count(outcome.entries, outcome.events)
+        prog = Progress(total, out, label="处理中", static_summary="处理完成 %d 个条目" % total)
         outcome.exec_events = op.execute(outcome.entries, outcome.events, prog)
         prog.done()
         outcome.written = op.written
@@ -1728,13 +1836,22 @@ def _summary_rows(outcome, keep_hardlink):
     ]
 
 
-def _footer_rows(outcome, written, verb, dup):
-    """完成块（extract / rename 共用；rename 多一行「无需处理」）。"""
+def _footer_rows(outcome, written, verb, dup, dirs=None, pruned=None):
+    """完成块（extract / rename 共用；rename 多一行「无需处理」）。
+
+    v1.7.0：extract 追加「目录」行（执行期实时计数）与「剪枝子树」行（仅 > 0）；
+    「跳过」统一为「跳过项」，与判定汇总一致。
+    """
     c = _count_events([outcome.events, outcome.exec_events])
-    rows = [(verb, "%d" % written), ("失败", "%d" % c[CAT_FAIL])]
+    rows = [(verb, "%d" % written)]
+    if dirs is not None:
+        rows.append(("目录", "%d" % dirs))
+    if pruned:
+        rows.append(("剪枝子树", "%d" % pruned))
+    rows.append(("失败", "%d" % c[CAT_FAIL]))
     if dup:
         rows.append(("无需处理", "%d" % c[CAT_UNCHANGED]))
-    rows += [("跳过", "%d" % c[CAT_SKIP]), ("回退项", "%d" % c[CAT_FALLBACK])]
+    rows += [("跳过项", "%d" % c[CAT_SKIP]), ("回退项", "%d" % c[CAT_FALLBACK])]
     return rows
 
 
@@ -1792,7 +1909,9 @@ class ExtractOp(Operation):
         return "", _summary_rows(outcome, keep_hardlink=True)
 
     def footer(self, outcome):
-        return ("解压中止" if outcome.aborted else "解压完成"), _footer_rows(outcome, self.written, "已写入", dup=False)
+        return ("解压中止" if outcome.aborted else "解压完成"), _footer_rows(
+            outcome, self.written, "已写入", dup=False,
+            dirs=self.written_dirs, pruned=self._count_pruned())
 
     def counts(self, events, exec_events):
         """v1.6.0：新增 process / pruned（failed 由基类提供）。"""
@@ -2033,20 +2152,22 @@ class ExtractOp(Operation):
                 except OSError as exc:
                     if entry.kind == "file":
                         self._discard(target, entry.name)
-                    out_bag.add(Event(CAT_FAIL, E_IO, entry.name, "%s: %s" % (type(exc).__name__, exc)))
+                    out_bag.add(Event(CAT_FAIL, E_IO, entry.name, _os_detail(exc)))
                     self._abort(E_IO, exc)
                     break
                 except MemberAbort as exc:
                     out_bag.add(Event(CAT_FAIL, exc.code, entry.name, exc.message))
                     self._abort(exc.code, exc.message)
                     break
+                finally:
+                    # v1.7.0 D-3：每条都推进（成功 / 跳过 / 失败），分母与分子同源
+                    done += 1
+                    progress.update(done)
                 if got == "dir":
                     self._dir_attrs.append((target, entry))
                     self.written_dirs += 1
                 elif got != "special":
                     self.written += 1
-                    done += 1
-                    progress.update(done)
             for target, entry in reversed(self._dir_attrs):
                 try:
                     os.chmod(target, entry.mode & 0o7777)
@@ -2174,12 +2295,27 @@ def _target_taken(dest_b, rel_b):
     return lstat_or_none(join_b(dest_b, rel_b)) is not None
 
 
-def _fold(path, dir_map):
-    """把路径按 dir_map（原路径 -> 改名后路径）中最长的前缀替换。"""
-    for old in sorted(dir_map, key=len, reverse=True):
-        if path == old or path.startswith(old + b"/"):
-            return dir_map[old] + path[len(old):]
-    return path
+class MoveNode(object):
+    """改动树节点（v1.7.0）：orig_name / new_name 为 basename bytes；name 为原始 Name。"""
+
+    __slots__ = ("orig_name", "new_name", "processed", "name", "children")
+
+    def __init__(self, orig_name, new_name, processed, name, children):
+        self.orig_name = orig_name
+        self.new_name = new_name
+        self.processed = processed
+        self.name = name
+        self.children = children
+
+    def __repr__(self):
+        return "MoveNode(%r -> %r%s)" % (self.orig_name, self.new_name, ", processed" if self.processed else "")
+
+
+def _prune_node(node):
+    """自底向上剪除「自身不动作且无 processed 后代」的节点；返回是否保留。"""
+    node.children = [c for c in node.children if _prune_node(c)]
+    node.children.sort(key=lambda c: c.orig_name)
+    return node.processed or bool(node.children)
 
 
 class RenameOp(Operation):
@@ -2192,6 +2328,10 @@ class RenameOp(Operation):
         self.to_encoding = to_encoding
         self.from_encoding = from_encoding
         self.converter = Converter(to_encoding, from_encoding)
+        # v1.7.0：改动树（_ensure_tree 幂等构建）
+        self._tree = None
+        self._processed = 0
+        self._stop = False
 
     # ---- 报表 ----
     def _enc_note(self):
@@ -2286,71 +2426,114 @@ class RenameOp(Operation):
         self.last_plan = plan
         return bag
 
-    # ---- 执行 ----
-    def moves(self, entries, events=None):
-        """把判定展开为实际移动 [(src_rel, dst_rel, index)]（决策 v1.4 4.3）。
+    # ---- 执行（改动树，v1.7.0 D-10~D-16）----
+    def _ensure_tree(self, entries):
+        """构建只收录「需要修改的条目及其承载祖先」的树；幂等，返回 processed 节点数。
 
-        目录按深度降序（子目录先改、父目录后改）；文件/链接在目录改名完成后按折叠后的
-        路径执行；被跳过目录的子树保持原地。
+        - processed=True ：该条目自身需要改名；
+        - processed=False：透传节点（无需处理 / 跳过 / 回退），自身不动，仅承载子项；
+        - 自身不动作且无 processed 后代的节点被剪除。
         """
-        plan = self.last_plan
-        dir_map = {}
-        moves = []
-        skipped_dirs = [
-            entries[i].raw
-            for i in plan.items
-            if plan.items[i]["category"] in (CAT_SKIP, CAT_FALLBACK) and entries[i].kind == "dir"
-        ]
-        # 被跳过/回退目录及其整棵子树都不移动（其余条目仍按各自判定执行）
-        working = [
-            (i, entries[i])
-            for i in plan.items
-            if plan.items[i]["category"] == CAT_PROCESS
-            and not any(entries[i].raw.startswith(s + b"/") for s in skipped_dirs)
-        ]
-        order = sorted(working, key=lambda p: (p[1].raw.count(b"/"), p[1].raw), reverse=True)
-        for index, entry in order:
-            if entry.kind != "dir":
+        if self._tree is not None:
+            return self._processed
+        root = MoveNode(b"", b"", False, None, [])
+        by_path = {b"": root}
+        count = 0
+        for index, entry in enumerate(entries):
+            parts = [p for p in entry.raw.split(b"/") if p not in (b"", b".")]
+            if not parts:
                 continue
-            moved_parent = _fold(entry.name.parent, dir_map)
-            dst_rel = (moved_parent + b"/" if moved_parent else b"") + plan.items[index]["new_name"]
-            dir_map[entry.raw] = dst_rel
-            if entry.raw != dst_rel:
-                moves.append((entry.raw, dst_rel, index))
-        for index, entry in order:
-            if entry.kind == "dir":
-                continue
-            if any(entry.raw.startswith(s + b"/") for s in skipped_dirs):
-                continue
-            moved_parent = _fold(entry.name.parent, dir_map)
-            dst_rel = (moved_parent + b"/" if moved_parent else b"") + plan.items[index]["new_name"]
-            if entry.raw != dst_rel:
-                moves.append((entry.raw, dst_rel, index))
-        return moves
+            parent, acc = root, b""
+            for part in parts[:-1]:
+                acc = part if not acc else acc + b"/" + part
+                node = by_path.get(acc)
+                if node is None:
+                    node = MoveNode(part, part, False, None, [])
+                    by_path[acc] = node
+                    parent.children.append(node)
+                parent = node
+            item = self.last_plan.items.get(index) or {"category": CAT_UNCHANGED}
+            leaf = MoveNode(parts[-1], parts[-1], False, entry.name, [])
+            if item["category"] == CAT_PROCESS:
+                leaf.new_name = item["new_name"]
+                leaf.processed = True
+                count += 1
+            parent.children.append(leaf)
+            # 目录条目登记自身路径，其子项挂到同一节点（避免目录被改名两次）
+            by_path.setdefault(b"/".join(parts), leaf)
+        root.children = [c for c in root.children if _prune_node(c)]
+        self._tree = root
+        self._processed = count
+        return count
+
+    def todo_count(self, entries, events):
+        """v1.7.0：分母 = 树上 processed 节点数（与执行动作同源）。"""
+        if self.last_plan is None:
+            return 0
+        return self._ensure_tree(entries)
+
+    def _rename_one(self, node, parent_parts, out_bag):
+        src = b"/".join(parent_parts + [node.orig_name])
+        dst = b"/".join(parent_parts + [node.new_name])
+        try:
+            target = join_b(self.root_b, dst)
+            existing = lstat_or_none(target)
+            if existing is not None:
+                # v1.1 容错：目标是一个空目录（同名但不同字节的目录项）时先删除再改名
+                if stat.S_ISDIR(existing.st_mode) and not os.listdir(target):
+                    os.rmdir(target)
+                else:
+                    raise OSError(errno.EEXIST, "目标已存在")
+            os.rename(join_b(self.root_b, src), target)
+            self.written += 1
+            return True
+        except OSError as exc:
+            out_bag.add(Event(CAT_FAIL, E_IO, node.name, _os_detail(exc)))
+            return False
 
     def execute(self, entries, events, progress):
+        """v1.7.0：递归改动树——先处理整棵子树，再改本节点（「子全改完再改父」）。"""
+        self._ensure_tree(entries)
+        self._stop = False
         out_bag = EventBag()
-        moves = self.moves(entries)
-        done = 0
-        for src_rel, dst_rel, index in moves:
-            entry = entries[index]
-            try:
-                dst = join_b(self.root_b, dst_rel)
-                existing = lstat_or_none(dst)
-                if existing is not None:
-                    # v1.1 容错：目标是一个空目录（同名但不同字节的目录项）时先删除再改名
-                    if stat.S_ISDIR(existing.st_mode) and not os.listdir(dst):
-                        os.rmdir(dst)
-                    else:
-                        raise OSError(errno.EEXIST, "目标已存在")
-                os.rename(join_b(self.root_b, src_rel), dst)
-                self.written += 1
-            except OSError as exc:
-                out_bag.add(Event(CAT_FAIL, E_IO, entry.name, "%s: %s" % (type(exc).__name__, exc)))
-            done += 1
-            progress.update(done)
-        self.processed = done
+        done = [0]
+
+        def visit(node, parent_parts):
+            run_children(node, parent_parts + [node.orig_name])
+            if node.processed and not self._stop:
+                self._rename_one(node, parent_parts, out_bag)
+                done[0] += 1
+                progress.update(done[0])
+
+        def run_children(parent, child_parts):
+            kids = parent.children
+            others = set(c.orig_name for c in kids if c.processed)
+            first, second = [], []
+            for c in kids:
+                if c.processed and c.new_name in others - {c.orig_name}:
+                    second.append(c)
+                else:
+                    first.append(c)
+            for c in first:
+                if self._stop:
+                    return
+                visit(c, child_parts)
+            for c in sorted(second, key=lambda n: n.orig_name, reverse=True):
+                if self._stop:
+                    return
+                visit(c, child_parts)
+
+        try:
+            run_children(self._tree, [])
+        except KeyboardInterrupt:
+            self._stop = True
+            self.aborted = True
+            self.abort_reason = "interrupted"
+            self.processed = done[0]
+            raise
+        self.processed = done[0]
         return out_bag
+
 
     # ---- JSON ----
     def json_data(self, source, outcome, applied):
@@ -2408,10 +2591,15 @@ class PackOp(Operation):
 
     def footer(self, outcome):
         c = _count_events([outcome.events, outcome.exec_events])
-        return "打包完成", [("已写入", "%d" % self.written), ("失败", "%d" % c[CAT_FAIL]), ("跳过", "%d" % c[CAT_SKIP])]
+        return "打包完成", [("已写入", "%d" % self.written), ("失败", "%d" % c[CAT_FAIL]), ("跳过项", "%d" % c[CAT_SKIP])]
 
     def counts(self, events, exec_events):
         return dict(Operation.counts(self, events, exec_events), entries=self.written)
+
+    def todo_count(self, entries, events):
+        """v1.7.0（D-3）：pax off 时 execute 会先写合成根 `./`，分母须同步 +1。"""
+        base = Operation.todo_count(self, entries, events)
+        return base if self.pax else base + 1
 
     # ---- 判定 ----
     def plan(self, entries, source):
@@ -2750,12 +2938,22 @@ def _finish(op, outcome, out):
     return code
 
 
+def emit_header(op, out, apply):
+    """v1.7.0 T0：在构造（可耗时的）来源之前输出 header，避免「先空白后突然出报表」。
+
+    报表渲染仍集中在 §2 输出层；cmd_* 只调用本入口（U-901 的约束不变）。
+    """
+    if out.json_mode:
+        return
+    TextReport(out).header_block(*op.header(apply))
+
+
 def cmd_inspect(args, out):
     path = args.path
     if os.path.isdir(path):
         source, kind = DirSource(path), "directory"
     elif os.path.isfile(path):
-        source, kind = ArchiveSource(path), "archive"
+        source, kind = ArchiveSource(path, out), "archive"
     else:
         raise ArcError("path-not-found", "路径不存在: %s" % path, "请确认路径是归档文件或目录", status="none")
     op = InspectOp(path, kind)
@@ -2777,9 +2975,10 @@ def _prepare_write(args, subcmd, *names):
 
 def cmd_extract(args, out):
     to_encoding, from_encoding = _prepare_write(args, "extract", "to_encoding", "from_encoding")
-    source = ArchiveSource(args.archive)
     op = ExtractOp(args.dest, to_encoding, from_encoding)
-    outcome = Flow().run(source, op, out, apply=args.apply)
+    emit_header(op, out, args.apply)          # v1.7.0 T0：header 先于构造（构造即扫描）
+    source = ArchiveSource(args.archive, out)
+    outcome = Flow().run(source, op, out, apply=args.apply, defer_header=True)
     return _finish(op, outcome, out)
 
 

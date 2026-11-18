@@ -33,7 +33,7 @@
 | `path-not-found` | 1 | `inspect` 的路径既不是归档文件也不是目录 | 请确认路径是归档文件或目录 |
 | `empty-target` | 1 | 成员名规范化后为空（指代归档根本身），无法写入 | 该条目在归档中无实际意义；可忽略，或用 `arc inspect` 确认 |
 | `dest-unwritable` | 1 | 无法创建 `--dest` | 检查路径与权限 |
-| `io-error` | 1 | 列目录 / 读写文件失败 | 检查权限 |
+| `io-error` | 1 | 列目录 / 读写文件失败（原因文本为「异常类型 + errno + 系统消息」，v1.7.0 起不再重复路径、不再出现反斜杠转义字节） | 检查权限 |
 | `interrupted` | 130 | Ctrl+C | 未完成的写盘内容请人工检查（`status=partial`） |
 
 ## 3. 回退项（exit 2）
@@ -88,7 +88,8 @@
 - 原始字节一律用**小写十六进制、无分隔**字符串（`rawHex`）。
 - `--json` 时 stdout 只有一份 JSON；人眼信息与进度走 stderr。
 - **v1.6.0 起 `extract` 的变更**：目标编码键为 `toEncoding`（原 `nameEncoding`，工具未发布故直接更名）；`counts` 新增 `failed` / `process` / `pruned`；每个**跳过目录**事件带 `prunedCount`（整数，无被剪子项时为 0）。`rename` / `pack` / `inspect` 的 JSON 契约不变（不含 `prunedCount`）。
-- `extract` 的 `counts` 恒等式：dry-run 为 `members == process + skipped + failed + pruned`；`--apply` 后为 `members == written + 本目录数 + skipped + failed + pruned`（`written` 只计文件与链接，不含目录）。
+- `extract` 的 `counts` 恒等式：dry-run 为 `members == process + skipped + failed + pruned`；`--apply` 后为 `members == written + 本目录数 + skipped + failed + pruned`（`written` 只计文件与符号链接 / 硬链接，不含目录）。
+- **v1.7.0 起**：文本完成块新增「目录」行（执行期实时计数，取自同一条路径的独立计数器，不做总数相减）与「剪枝子树」行（仅 > 0 时输出）；`跳过` 标签统一为「跳过项」。`--apply` 不再输出 dry-run 的判定汇总，只输出 header → 进度 → 完成块。
 
 ## 5. 跳过项口径对照（两命令不可直接对照数字）
 
