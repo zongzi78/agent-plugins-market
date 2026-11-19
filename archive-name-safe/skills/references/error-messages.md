@@ -92,7 +92,7 @@
 - **v1.7.0 起**：文本完成块新增「目录」行（执行期实时计数，取自同一条路径的独立计数器，不做总数相减）与「剪枝子树」行（仅 > 0 时输出）；`跳过` 标签统一为「跳过项」。`--apply` 不再输出 dry-run 的判定汇总，只输出 header → 进度 → 完成块。
 - **v1.8.0 起**：
   - 事件新增 `targetHex` / `targetUtf8` / `targetGbk`（该条目的**目标字节**，整条路径）；`target-exists` 与 `duplicate-target` 均带，`cycle` 不带。新增 `cycleMembers`（环成员名字对象数组，仅 `cycle` 事件带）。
-  - 文本明细中：`target-exists` / `duplicate-target` 显示「目标字节」；「撞名对象」只在 `duplicate-target` 显示（`target-exists` 不显示）；`cycle` 显示「环成员」。
+  - 文本明细中：`target-exists` / `duplicate-target` **不显示**「目标字节」（仅保留在 `--json` 的 `target*` 键中）；「撞名对象」只在 `duplicate-target` 显示（`target-exists` 不显示）；`cycle` 显示「环成员」。
   - 清单（`skipped[]` 等）与文本明细统一**按原始字节（`rawHex`）升序**，与来源顺序无关；`inspect` 的 DUAL/UNKNOWN 与不安全路径列表同样按 `rawHex` 升序。
   - `extract` 完成块改为**互斥去向**：`已写入 + 目录 + 失败 + 跳过项 + 剪枝 == 条目数`；回退项**不单列**（已含在「已写入 / 目录」中，明细块仍按条列出）。dry-run 判定汇总仍保留「回退项」行。
   - `rename` 冲突一律判 `target-exists`（阻碍者恒来自文件系统）；执行层改为 Kahn 拓扑排序，环内条目判 `cycle` 并在文本中列出环成员。

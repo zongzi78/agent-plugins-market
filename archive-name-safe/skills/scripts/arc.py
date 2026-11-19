@@ -430,8 +430,6 @@ class TextReport(object):
     def render_event(self, event):
         view = _as_view(event.name)
         self.name_block(raw=view.raw, utf8=view.utf8, gbk=view.gbk, extra=(self.event_reason(event),))
-        if event.code in (E_EXISTS, E_DUPLICATE) and event.target is not None:   # v1.8.0 D-11
-            self._raw_block("目标字节：", _as_raw(event.target))
         if event.code == E_DUPLICATE and event.conflict_with is not None:        # D-11：仅 duplicate-target 显示撞名对象
             self._raw_block("撞名对象：", _as_raw(event.conflict_with))
         if event.code == E_CYCLE and event.cycle_members:                        # D-16：环成员
@@ -441,7 +439,7 @@ class TextReport(object):
             self.out.info("    子树：    %d 项随此目录一并跳过" % event.pruned_count)
 
     def _raw_block(self, label, raw):
-        """'<标签>hex' + 两行双视图（原始字节块，用于目标字节 / 撞名对象 / 环成员）。"""
+        """'<标签>hex' + 两行双视图（原始字节块，用于撞名对象 / 环成员）。"""
         self.out.info("    %s%s" % (label, raw.hex()))
         self.out.info("      UTF-8：  %s" % view_text(raw.decode("utf-8", "replace")))
         self.out.info("      GBK：    %s" % view_text(raw.decode("gbk", "replace")))
@@ -2632,7 +2630,7 @@ class RenameOp(Operation):
                     items[i] = {"category": CAT_FALLBACK, "code": fb_of[i], "new_name": tgt_of[i],
                                 "target": tgt_of[i], "process": False}
                 elif decision.op == OP_SKIP_EXISTS:
-                    # D-9 / D-11：阻碍者来自文件系统，无「同源撞名对象」，只展示目标字节
+                    # D-9 / D-11：阻碍者来自文件系统，无「同源撞名对象」；目标字节只进 JSON，文本不显示
                     items[i] = {"category": CAT_SKIP, "code": E_EXISTS, "target": tgt_of[i]}
                 else:
                     # 环只由执行层产出（Kahn 残余）；plan 侧的 O_WRITE 一律 process
