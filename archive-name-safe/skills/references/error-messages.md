@@ -22,8 +22,8 @@
 | `archive-invalid` | 1 | 非 tar、截断、校验和错误、压缩流损坏、成员无中间目录但读不出内容 | 确认文件完整；只支持 tar / tar.gz / tar.bz2 / tar.xz |
 | `platform-unsupported` | 1 | Windows 上运行 `extract` / `pack` / `rename` | 改用 WSL；或先用 `arc inspect`；名字都正常时用系统 `tar -xf` |
 | `unsafe-path` | 1 | 归档含父目录引用 / 绝对路径 / 规范化后越出目标目录（`extract` 整包拒绝，未写任何文件） | 归档可能不可信；先用 `arc inspect` 查看 |
-| `duplicate-target` | 1 | 两个归档成员转码后目标字节相同（如 GBK 版与 UTF-8 版「副本」） | 保留先出现的一个，其余跳过；需要另一个时先解到别的目录再改名 |
-| `target-exists` | 1 | `extract` 目标位置已存在同名项 | 换一个空的 `--dest`，或先处理该文件 |
+| `duplicate-target` | 1 | **仅 `extract`**：两个归档成员转码后目标字节相同（如 GBK 版与 UTF-8 版「副本」） | 保留先出现的一个，其余跳过；需要另一个时先解到别的目录再改名 |
+| `target-exists` | 1 | **`extract`** 目标位置已存在同名项；**`rename`** 目标名在磁盘上已被另一条目实占（原地点位冲突） | `extract`：换一个空的 `--dest`，或先处理该文件；`rename`：先处理占位的那一份（如改名或移走），再重跑 |
 | `not-a-directory` | 1 | 成员是目录，但目标位置已被非目录占用 | 换一个空的 `--dest` |
 | `link-target-skipped` | 1 | 硬链接目标成员因冲突被跳过 | 先解出目标成员，再单独处理该硬链接 |
 | `encode-invalid` | 1 | 编码名非法（只接受 `utf-8` / `gbk`）；`pack --pax on` 有名字无法按 `--from-encoding` 解码（不生成归档） | 检查编码名 / 源编码；或改用 `--pax off` |
@@ -53,7 +53,7 @@
 |---|---|
 | `extract` 撞名 / 目标已存在 / 目录位置被占 / 硬链接目标缺失或被跳过 | `skipped[]`（`duplicate-target` / `target-exists` / `not-a-directory` / `link-target-*`） |
 | `extract` 跳过特殊文件（FIFO 等） | `skipped[]`（`special-file`） |
-| `rename` 的冲突 / 环 / 目标已存在 | `skipped[]`（`duplicate-target` / `cycle` / `target-exists`） |
+| `rename` 的冲突 / 环 | `skipped[]`（`target-exists` / `cycle`；v1.8.0 起 rename 不再产出 `duplicate-target`） |
 | 目录 / 文件属性设置失败 | `warnings[]` |
 
 跳过项与失败项的名字一律使用名字对象 `{rawHex, utf8, gbk}`（`rawHex` 为整条路径字节）；撞名项另带 `conflictsWith`（同为名字对象）。
@@ -90,13 +90,19 @@
 - **v1.6.0 起 `extract` 的变更**：目标编码键为 `toEncoding`（原 `nameEncoding`，工具未发布故直接更名）；`counts` 新增 `failed` / `process` / `pruned`；每个**跳过目录**事件带 `prunedCount`（整数，无被剪子项时为 0）。`rename` / `pack` / `inspect` 的 JSON 契约不变（不含 `prunedCount`）。
 - `extract` 的 `counts` 恒等式：dry-run 为 `members == process + skipped + failed + pruned`；`--apply` 后为 `members == written + 本目录数 + skipped + failed + pruned`（`written` 只计文件与符号链接 / 硬链接，不含目录）。
 - **v1.7.0 起**：文本完成块新增「目录」行（执行期实时计数，取自同一条路径的独立计数器，不做总数相减）与「剪枝子树」行（仅 > 0 时输出）；`跳过` 标签统一为「跳过项」。`--apply` 不再输出 dry-run 的判定汇总，只输出 header → 进度 → 完成块。
+- **v1.8.0 起**：
+  - 事件新增 `targetHex` / `targetUtf8` / `targetGbk`（该条目的**目标字节**，整条路径）；`target-exists` 与 `duplicate-target` 均带，`cycle` 不带。新增 `cycleMembers`（环成员名字对象数组，仅 `cycle` 事件带）。
+  - 文本明细中：`target-exists` / `duplicate-target` 显示「目标字节」；「撞名对象」只在 `duplicate-target` 显示（`target-exists` 不显示）；`cycle` 显示「环成员」。
+  - 清单（`skipped[]` 等）与文本明细统一**按原始字节（`rawHex`）升序**，与来源顺序无关；`inspect` 的 DUAL/UNKNOWN 与不安全路径列表同样按 `rawHex` 升序。
+  - `extract` 完成块改为**互斥去向**：`已写入 + 目录 + 失败 + 跳过项 + 剪枝 == 条目数`；回退项**不单列**（已含在「已写入 / 目录」中，明细块仍按条列出）。dry-run 判定汇总仍保留「回退项」行。
+  - `rename` 冲突一律判 `target-exists`（阻碍者恒来自文件系统）；执行层改为 Kahn 拓扑排序，环内条目判 `cycle` 并在文本中列出环成员。
 
 ## 5. 跳过项口径对照（两命令不可直接对照数字）
 
 | 事件码 | 两命令均可能产出 | 比较对象 |
 |---|---|---|
-| `duplicate-target` | **两命令均可能** | 转码后目标相同：`extract` 比整条 target（归档内自撞，含不同编码的同名目录/文件）；`rename` 比同目录内的 basename |
-| `target-exists` | **两命令均可能** | 目标已被占用：`extract` 是 `--dest` 下已存在；`rename` 是磁盘同目录已存在 |
+| `duplicate-target` | **仅 `extract`** | 转码后目标相同：比整条 target（归档内自撞，含不同编码的同名目录/文件） |
+| `target-exists` | **两命令均可能** | 目标已被占用：`extract` 是 `--dest` 下已存在；`rename` 是磁盘同目录已有条目实占该名字（含「同名双编码」的 GBK/UTF-8 两份并存） |
 
 两者数量天然不同，不可直接相加或对照。`extract` 另会把「被跳过目录的全部子项」折叠进该目录事件的 `prunedCount`，因此其「跳过项」数通常远小于成员级冲突数。
 

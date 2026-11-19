@@ -38,7 +38,7 @@ import zlib
 # --------------------------------------------------------------------------
 # §1 常量
 # --------------------------------------------------------------------------
-ARC_VERSION = "1.7.0"
+ARC_VERSION = "1.8.0"
 NAME_ENCODINGS = ("utf-8", "gbk")
 _CHUNK = 1024 * 1024
 
@@ -79,9 +79,9 @@ E_IO = "io-error"
 
 # 唯一文案表（决策 v1.4 P-1：同一事件在任何子命令中的文本逐字一致）
 EVENT_TEXT = {
-    (CAT_SKIP, E_DUPLICATE): "与另一条目转码后同名（保留先出现者）",
+    (CAT_SKIP, E_DUPLICATE): "目标位置被另一条目占用（该条目保持原名），不改名",
     (CAT_SKIP, E_EXISTS): "目标位置已存在同名项，不覆盖",
-    (CAT_SKIP, E_CYCLE): "与另一条目互为目标（环），不改名",
+    (CAT_SKIP, E_CYCLE): "改变顺序无法解开（环），不改名",
     (CAT_SKIP, E_SPECIAL): "特殊文件（FIFO/设备等），不解封",
     (CAT_SKIP, E_LINK_MISSING): "硬链接目标不在归档中",
     (CAT_SKIP, E_LINK_SKIPPED): "硬链接目标未解出（已被跳过）",
@@ -430,14 +430,21 @@ class TextReport(object):
     def render_event(self, event):
         view = _as_view(event.name)
         self.name_block(raw=view.raw, utf8=view.utf8, gbk=view.gbk, extra=(self.event_reason(event),))
-        if event.conflict_with is not None:
-            rview = _as_view(event.conflict_with)
-            self.out.info("    撞名对象：%s" % rview.raw.hex())
-            self.out.info("      UTF-8：  %s" % view_text(rview.utf8))
-            self.out.info("      GBK：    %s" % view_text(rview.gbk))
+        if event.code in (E_EXISTS, E_DUPLICATE) and event.target is not None:   # v1.8.0 D-11
+            self._raw_block("目标字节：", _as_raw(event.target))
+        if event.code == E_DUPLICATE and event.conflict_with is not None:        # D-11：仅 duplicate-target 显示撞名对象
+            self._raw_block("撞名对象：", _as_raw(event.conflict_with))
+        if event.code == E_CYCLE and event.cycle_members:                        # D-16：环成员
+            for member in event.cycle_members:
+                self._raw_block("环成员：", _as_raw(member))
         if event.pruned_count:   # v1.6.0：仅 > 0 时输出
             self.out.info("    子树：    %d 项随此目录一并跳过" % event.pruned_count)
 
+    def _raw_block(self, label, raw):
+        """'<标签>hex' + 两行双视图（原始字节块，用于目标字节 / 撞名对象 / 环成员）。"""
+        self.out.info("    %s%s" % (label, raw.hex()))
+        self.out.info("      UTF-8：  %s" % view_text(raw.decode("utf-8", "replace")))
+        self.out.info("      GBK：    %s" % view_text(raw.decode("gbk", "replace")))
     def abort_block(self, processed, total, written, reason):
         """中止块（决策 v1.2 4.6）：中断的运行绝不能看起来像已完成。"""
         self.out.info("")
@@ -488,6 +495,9 @@ class TextReport(object):
     def _inspected(self, title, tail, items, with_reason=False):
         """一段「名字块清单」：标题（含个数与说明）+ 逐项双视图。空列表不输出。
 
+        v1.8.0 D-3：调用方传入的 items 已按 raw 排序（构造期排序，保证 JSON 一并稳定）。
+        
+
         仅「不安全路径」块附原因行；DUAL / UNKNOWN 块只有双视图（与 v1.4 逐字一致）。
         """
         if not items:
@@ -501,6 +511,13 @@ class TextReport(object):
 def _as_view(name):
     view = name.view() if isinstance(name, Name) else name
     return view
+
+
+def _as_raw(obj):
+    """名字对象 / bytes -> 原始字节（v1.8.0：Event.target / cycle_members 共用的取值口径）。"""
+    if isinstance(obj, bytes):
+        return obj
+    return _as_view(obj).raw
 
 
 # --------------------------------------------------------------------------
@@ -664,6 +681,39 @@ class Name(object):
 
     def __repr__(self):
         return "Name(%r)" % (self.raw,)
+
+
+_RESOLVED_INFO = {}          # id(Name) -> (Name, NameInfo)：Name 无 __weakref__，用强引用保活防 id 复用
+
+
+def attach_resolved_info(entries):
+    """来源加载后附上各条目的整条路径解析结果（v1.8.0：rename 判定与 extract 同源）。
+
+    条目本身就是该来源的解析语境（目录来源看磁盘字节、归档来源看 name[]/PAX），
+    因此这里一次性解析、后续 convert 直接复用，不再在 plan 内部二次 iter_entries
+    （那样一旦对来源多迭代一遍就等于多读一遍归档，且与 entries 的对齐关系脆弱）。
+    """
+    for entry in entries:
+        _RESOLVED_INFO[id(entry.name)] = (entry.name, resolve_path(entry.name.raw, entry.name.pax_path))
+
+
+def resolved_info(name, from_encoding=None):
+    """整条路径的解析结果（一次解析、多处复用）。
+
+    优先用来源加载时附上的结果（attach_resolved_info）——归档来源须如此，否则会对 tar 再读
+    一遍；未附上时（测试直接构造 Entry）按 name.raw / name.pax_path / from_encoding 现解。
+    """
+    hit = _RESOLVED_INFO.get(id(name))
+    if hit is not None and hit[0] is name:
+        info = hit[1]
+        if from_encoding is not None and info.cls == DUAL and info.unicode is None:
+            # 附着的是「未给 from-encoding」的 DUAL 结果；--from-encoding 语义要按它重解
+            try:
+                return NameInfo(name.raw, info.cls, name.raw.decode(from_encoding), "raw")
+            except UnicodeDecodeError:
+                return info
+        return info
+    return resolve_path(name.raw, name.pax_path, from_encoding)
 
 
 def count_members(names):
@@ -1391,15 +1441,19 @@ class Converter(object):
         self.name_encoding = name_encoding
         self.from_encoding = from_encoding
 
-    def convert_strategy(self, name):
+    def convert_strategy(self, name, info=None):
         """唯一转码分支策略（extract / rename 共用）：原始字节 + 至多一个回退码。
 
         - 整条 ASCII：原样字节；
         - 整条 DUAL / UNKNOWN：原样字节 + 对应回退码；
         - 目标编码无法表示：原样字节 + encode-failed；
         - 其余：按目标编码重编码。
+
+        info：来源侧已解析的结果（load_entries -> attach_resolved_info）；缺省时按
+        name.raw / name.pax_path / self.from_encoding 现解。
         """
-        info = resolve_path(name.raw, name.pax_path, self.from_encoding)
+        if info is None:
+            info = resolve_path(name.raw, name.pax_path, self.from_encoding)
         if info.cls == ASCII or info.unicode is None:
             code = None if info.cls == ASCII else (FB_DUAL if info.cls == DUAL else FB_UNKNOWN)
             return info, name.raw, code
@@ -1417,12 +1471,12 @@ class Converter(object):
             return Converted(None, info, fallbacks)
         return Converted(b"/".join(parts), info, fallbacks)
 
-    def convert_rel(self, name):
+    def convert_rel(self, name, info=None):
         """整条路径的目标字节（rename 用）：与 convert 同一策略，但不做规范化。
 
-        返回 (bytes, Fallback | None)；basename 切分由调用方负责。
+        info：来源侧已解析的结果（见 convert_strategy）。返回 (bytes, Fallback | None)。
         """
-        info, data, code = self.convert_strategy(name)
+        info, data, code = self.convert_strategy(name, info)
         return data, (None if code is None else Fallback(code))
 
     def convert_link(self, link_raw):
@@ -1438,6 +1492,71 @@ class Converter(object):
             return info.unicode.encode(self.name_encoding), None
         except UnicodeEncodeError:
             return link_raw, Fallback(FB_SYMLINK)
+
+
+def _place_key(raw):
+    """名字 bytes -> 规范化比较键：折叠空段与 '.' 后的 component tuple（v1.8.0 D-5）。"""
+    return tuple(p for p in raw.split(b"/") if p not in (b"", b"."))
+
+
+def raw_basename(raw):
+    """整条路径 bytes -> 最后一段（折叠空段与 '.'）。"""
+    parts = _place_key(raw)
+    return parts[-1] if parts else None
+
+
+def _occupant_split(group, disk_base, new_base, i):
+    """同目录组内、「当前磁盘名 == 目标名」的其它条目，按「是否也让位」分两类（v1.8.0 D-5 / D-14）。
+
+    disk_base(j) / new_base(j)：当前磁盘名与计划目标名（均为 basename bytes；None = 无目标）。
+    stayers：自身不让位（无目标 / 目标 == 自身：unchanged、回退项）→ 目标位置永不让位；
+    movers ：计划会改到别的名字 → 会让位（被 plan 判 target-exists 的条目也在此，
+             由 _propagate_blocked 闭合为不让位）。
+    """
+    tgt = new_base(i)
+    if tgt is None:
+        return [], []
+    parts = _place_key(tgt)
+    if not parts:
+        return [], []
+    key = parts[-1]
+    stayers, movers = [], []
+    for j in group:
+        if j == i:
+            continue
+        disk = disk_base(j)
+        dparts = _place_key(disk) if disk is not None else ()
+        if not dparts or dparts[-1] != key:
+            continue
+        nb = new_base(j)
+        if nb is None or nb == disk:
+            stayers.append(j)
+        else:
+            movers.append(j)
+    return stayers, movers
+
+
+def _propagate_blocked(group, disk_base, new_base, fb_of=None, conflicts=None):
+    """判定哪些改名条目最终无法完成（目标位被不让位者永久占用）——rename 冲突判定的唯一入口。
+
+    与 _occupant_split 共用同一判据（D-14）：持有者中只要有 stayer（无目标 / 目标 == 自身，
+    含回退项），本条即被挡；只有 mover 不是 blockage——但若该 mover 自己被挡住，它同样不会
+    让位，需推到不动点。返回判 skip 的 key 集合（D-5 / D-6 / D-14）。
+    """
+    conflicts = conflicts or []
+    keys = [c["key"] for c in conflicts if c["target"] is not None]
+    closed = set()
+    changed = True
+    while changed:                    # 推到不动点（链式传播）
+        changed = False
+        for key in keys:
+            if key in closed:
+                continue
+            stayers, movers = _occupant_split(group, disk_base, new_base, key)
+            if stayers or any(m in closed for m in movers):
+                closed.add(key)
+                changed = True
+    return closed
 
 
 class ConflictDecision(object):
@@ -1461,7 +1580,13 @@ class ConflictPlanner(object):
 
     entries: [{"key", "target"(None=本批不写), "exists", "cycle"(可选), "cycleWith"(可选)}]
     两个源坍缩到同一目标时保留第一个（来源顺序稳定），其余跳过。
+
+    v1.8.0：rename=True 时改用 rename 口径——阻碍者恒来自文件系统，冲突一律 target-exists
+    （D-6），discard=True 的条目判 OP_WRITE 且 target=None（plan 侧映射为 unchanged）。
     """
+
+    def __init__(self, rename=False):
+        self.rename = rename
 
     def plan(self, entries):
         targets = {}
@@ -1473,6 +1598,16 @@ class ConflictPlanner(object):
         for entry in entries:
             key = entry["key"]
             target = entry["target"]
+            if self.rename:
+                if entry.get("cycle"):
+                    decisions.append(ConflictDecision(key, target, OP_SKIP_CYCLE, E_CYCLE, entry.get("cycleWith")))
+                elif target is None and entry.get("discard"):
+                    decisions.append(ConflictDecision(key, None, OP_WRITE))
+                elif entry.get("exists"):
+                    decisions.append(ConflictDecision(key, target, OP_SKIP_EXISTS, E_EXISTS))
+                else:
+                    decisions.append(ConflictDecision(key, target, OP_WRITE))
+                continue
             if target is None:
                 if entry.get("exists"):
                     decisions.append(ConflictDecision(key, None, OP_SKIP_EXISTS, E_EXISTS))
@@ -1558,15 +1693,19 @@ def _count_excluded(root_b, patterns):
 class Event(object):
     """一个条目级事件（决策 v1.4 4.1 / 5.3）。文案由报表层按 (category, code) 查 EVENT_TEXT。"""
 
-    __slots__ = ("category", "code", "name", "detail", "conflict_with", "pruned_count")
+    __slots__ = ("category", "code", "name", "detail", "conflict_with", "pruned_count",
+                 "target", "cycle_members")
 
-    def __init__(self, category, code, name, detail="", conflict_with=None, pruned_count=None):
+    def __init__(self, category, code, name, detail="", conflict_with=None, pruned_count=None,
+                 target=None, cycle_members=None):
         self.category = category
         self.code = code
         self.name = name
         self.detail = detail
         self.conflict_with = conflict_with
         self.pruned_count = pruned_count   # v1.6.0：被剪子项数；None = 不输出该键
+        self.target = target               # v1.8.0 D-10：目标字节（整条路径 bytes）；None = 不输出
+        self.cycle_members = cycle_members # v1.8.0 D-16：环成员（名字对象列表）；None = 不输出
 
     def to_json(self):
         item = self.name.to_json() if isinstance(self.name, Name) else dict(self.name)
@@ -1580,6 +1719,13 @@ class Event(object):
             item["conflictsWith"] = None
         if self.pruned_count is not None:
             item["prunedCount"] = self.pruned_count
+        if self.target is not None:                       # v1.8.0 D-10：目标字节双视图（扁平三键）
+            raw = _as_raw(self.target)
+            item["targetHex"] = raw.hex()
+            item["targetUtf8"] = raw.decode("utf-8", "replace")
+            item["targetGbk"] = raw.decode("gbk", "replace")
+        if self.cycle_members is not None:                # v1.8.0 D-16
+            item["cycleMembers"] = [m.to_json() if isinstance(m, Name) else dict(m) for m in self.cycle_members]
         return item
 
     def __repr__(self):
@@ -1646,11 +1792,14 @@ def load_entries(source, out):
     目录来源保持两遍结构：先 count 得分母，再 load 第二遍推进进度。
     """
     if getattr(source, "progress_done", None) is True:
-        return len(getattr(source, "_entries", ())), source.load(None)
+        entries = source.load(None)
+        attach_resolved_info(entries)
+        return len(getattr(source, "_entries", ())), entries
     total = source.count(None)
     prog = Progress(total, out, label="加载中", static_summary="加载完成 %d 个条目" % total)
     entries = source.load(prog)
     prog.done()
+    attach_resolved_info(entries)
     return total, entries
 
 
@@ -1744,9 +1893,12 @@ class Flow(object):
         v1.5.1：unchanged 的成员没有任何名字要改、也没有原因可解释，若也逐条渲染，
         rename 会把大量纯 ASCII 成员刷成空原因块（明细仅保留在 JSON 的 unchanged[] 中）。
         """
+        if exec_events is not None:
+            ordered = sorted(events.events + exec_events.events, key=_event_sort_key)   # v1.8.0 D-4
+        else:
+            ordered = sorted(events.events, key=_event_sort_key)
         for category in (CAT_SKIP, CAT_FALLBACK, CAT_FAIL):
-            merged = list(events.of(category)) + (list(exec_events.of(category)) if exec_events is not None else [])
-            report.event_block(category, merged)
+            report.event_block(category, [e for e in ordered if e.category == category])
 
 
 def result_code(plan_events, exec_events):
@@ -1836,7 +1988,7 @@ def _summary_rows(outcome, keep_hardlink):
     ]
 
 
-def _footer_rows(outcome, written, verb, dup, dirs=None, pruned=None):
+def _footer_rows(outcome, written, verb, dup, dirs=None, pruned=None, fallback=True):
     """完成块（extract / rename 共用；rename 多一行「无需处理」）。
 
     v1.7.0：extract 追加「目录」行（执行期实时计数）与「剪枝子树」行（仅 > 0）；
@@ -1851,14 +2003,24 @@ def _footer_rows(outcome, written, verb, dup, dirs=None, pruned=None):
     rows.append(("失败", "%d" % c[CAT_FAIL]))
     if dup:
         rows.append(("无需处理", "%d" % c[CAT_UNCHANGED]))
-    rows += [("跳过项", "%d" % c[CAT_SKIP]), ("回退项", "%d" % c[CAT_FALLBACK])]
+    rows.append(("跳过项", "%d" % c[CAT_SKIP]))
+    if fallback:                                   # v1.8.0 D-1：extract 的回退项已含在「已写入 / 目录」中，不单列
+        rows.append(("回退项", "%d" % c[CAT_FALLBACK]))
     return rows
 
 
-def _event_list(events, bag, category):
-    return [e for e in (events.of(category) if events is not None else [])] + (
-        [e for e in bag.of(category)] if bag is not None else []
-    )
+def _event_sort_key(event):
+    """事件排序键（v1.8.0 D-4）：合并 plan 与 exec 事件后按 name.raw 排序，与来源顺序无关。"""
+    name = event.name
+    raw = name.raw if isinstance(name, Name) else bytes.fromhex(name["rawHex"])
+    return (raw, event.category or "", event.code or "")
+
+
+
+def _sorted_json(outcome, category):
+    """JSON 清单（v1.8.0 D-4）：plan + exec 合并后按 name.raw 排序，与来源顺序无关。"""
+    merged = outcome.events.events + outcome.exec_events.events
+    return [e.to_json() for e in sorted(merged, key=_event_sort_key) if e.category == category]
 
 
 def _count_events(bags):
@@ -1911,7 +2073,7 @@ class ExtractOp(Operation):
     def footer(self, outcome):
         return ("解压中止" if outcome.aborted else "解压完成"), _footer_rows(
             outcome, self.written, "已写入", dup=False,
-            dirs=self.written_dirs, pruned=self._count_pruned())
+            dirs=self.written_dirs, pruned=self._count_pruned(), fallback=False)
 
     def counts(self, events, exec_events):
         """v1.6.0：新增 process / pruned（failed 由基类提供）。"""
@@ -1961,7 +2123,8 @@ class ExtractOp(Operation):
                 bag.add(Event(CAT_PROCESS, None, entry.name))
             else:
                 bag.add(Event(item["category"], item["code"], entry.name, item.get("detail", ""),
-                              item.get("conflict_with"), pruned_count=item.get("pruned_count")))
+                              item.get("conflict_with"), pruned_count=item.get("pruned_count"),
+                              target=item.get("target")))   # v1.8.0 D-10：extract 侧目标字节
         self.last_plan = plan
         return bag
 
@@ -2031,6 +2194,7 @@ class ExtractOp(Operation):
                 plan.items[decision.key] = {
                     "category": CAT_SKIP, "code": decision.reason, "conflict_with": rival,
                     "pruned_count": 0,
+                    "target": decision.target,   # v1.8.0 D-10：转码后的整条目标路径
                 }
                 plan.items[decision.key].pop("process", None)
                 raw = name_of[decision.key].raw
@@ -2275,10 +2439,10 @@ class ExtractOp(Operation):
             "counts": counts,
             "distributionUnit": "member",
             "distribution": dist,
-            "fallback": [e.to_json() for e in _event_list(outcome.events, outcome.exec_events, CAT_FALLBACK)],
-            "skipped": [e.to_json() for e in _event_list(outcome.events, outcome.exec_events, CAT_SKIP)],
-            "unchanged": [e.to_json() for e in _event_list(outcome.events, outcome.exec_events, CAT_UNCHANGED)],
-            "failed": [e.to_json() for e in _event_list(outcome.events, outcome.exec_events, CAT_FAIL)],
+            "fallback": _sorted_json(outcome, CAT_FALLBACK),
+            "skipped": _sorted_json(outcome, CAT_SKIP),
+            "unchanged": _sorted_json(outcome, CAT_UNCHANGED),
+            "failed": _sorted_json(outcome, CAT_FAIL),
             "warnings": outcome.warnings,
         }
 
@@ -2293,6 +2457,52 @@ def _target_taken(dest_b, rel_b):
     if os.name != "posix":
         return False
     return lstat_or_none(join_b(dest_b, rel_b)) is not None
+
+
+def _split_parent(raw):
+    """整条路径 bytes -> (父目录 bytes, basename bytes|None)。不依赖 Name.parent。"""
+    parts = [p for p in raw.split(b"/") if p not in (b"", b".")]
+    return b"/".join(parts[:-1]), (parts[-1] if parts else None)
+
+
+def _event_target(raw, base):
+    """rename 事件的「目标字节」：target = 原条目的父目录 + 目标 basename（根级不带前导 '/'）。"""
+    if base is None:
+        return None
+    parent, _ = _split_parent(raw)
+    return base if not parent else parent + b"/" + base
+
+
+def _find_cycles(nodes, deps):
+    """DFS 三色找环（v1.8.0 D-15）；nodes 为下标列表、deps 为 {node: set(node)}。
+
+    仅对 Kahn 残余节点调用。返回 {node: [环成员，从该成员起按依赖方向]}。
+    """
+    WHITE, GRAY, BLACK = 0, 1, 2
+    order = list(nodes)
+    color = dict((n, WHITE) for n in order)
+    out = {}
+
+    def dfs(n, path):
+        color[n] = GRAY
+        path.append(n)
+        for m in order:
+            if m not in deps.get(n, ()) or color.get(m) is None:
+                continue
+            if color[m] == GRAY:
+                ring = path[path.index(m):]
+                for x in ring:
+                    i = ring.index(x)
+                    out.setdefault(x, ring[i:] + ring[:i])
+            elif color[m] == WHITE:
+                dfs(m, path)
+        path.pop()
+        color[n] = BLACK
+
+    for n in order:
+        if color[n] == WHITE:
+            dfs(n, [])
+    return out
 
 
 class MoveNode(object):
@@ -2332,6 +2542,7 @@ class RenameOp(Operation):
         self._tree = None
         self._processed = 0
         self._stop = False
+        self.failed_ids = set()     # v1.8.0：本次执行中改名失败的节点 id（诊断用，不参与 Kahn 条件）
 
     # ---- 报表 ----
     def _enc_note(self):
@@ -2356,11 +2567,23 @@ class RenameOp(Operation):
 
 
     def plan(self, entries, source):
-        """每条目归入一类：process / unchanged / skip / fallback（决策 v1.4 4.3 / 4.6）。"""
+        """每条目归入一类：process / unchanged / skip / fallback（v1.8.0 D-5 / D-6 / D-10）。
+
+        占位判定：同目录中「当前磁盘名 == 本条目标名」的条目分两类——自身不让位者（unchanged /
+        回退）直接使本条 skip；计划会让位者则允许本条 process（执行层 Kahn 保证顺序），
+        但若该「会让位者」本身被挡住，由 _propagate_blocked 推到不动点后同样判 skip。
+
+        回退项（DUAL 未给 --from-encoding / UNKNOWN / encode-failed）在 rename 中的「回退」即
+        「不处理」：目标就是自己的当前名，它既不让位、也不需要被让位，因此不参与占位判定——
+        它永远不是被挡的一方，在 _occupant_split 里自然落入 stayers。
+        """
         new_of = {}
         fb_of = {}
         for index, entry in enumerate(entries):
-            new_of[index], fb = self.converter.convert_rel(entry.name)
+            # 来源侧的解析结果优先（Source.iter_entries 产出 (entry, NameInfo)，与 extract 同源）；
+            # 不得在 plan 内按位置二次 iter_entries——那会与 entries 错位。
+            new_of[index], fb = self.converter.convert_rel(
+                entry.name, resolved_info(entry.name, self.from_encoding))
             fb_of[index] = None if fb is None else fb.code
         by_dir = {}
         for index, entry in enumerate(entries):
@@ -2368,7 +2591,6 @@ class RenameOp(Operation):
         items = {}
         for parent in sorted(by_dir):
             group = sorted(by_dir[parent], key=lambda i: entries[i].raw)
-            old_names = set(entries[i].raw for i in group)
             # 目标 = 同目录下转码后的 basename
             tgt_of = {}
             for i in group:
@@ -2378,60 +2600,59 @@ class RenameOp(Operation):
                     if cut >= 0:
                         raw_new = raw_new[cut + 1:]
                 tgt_of[i] = raw_new
-            key_of_raw = dict((entries[i].raw, i) for i in group)
+            disk = lambda j: raw_basename(entries[j].raw)
+            new = lambda j: tgt_of[j]
             conflicts = []
             for i in group:
-                raw_new = tgt_of[i]
-                if raw_new is None:
-                    conflicts.append({"key": i, "target": None})
+                if tgt_of[i] is None:
+                    conflicts.append({"key": i, "target": None})        # 保留原「坍缩为空」语义
                     continue
-                mate = key_of_raw.get(raw_new)
-                partner = tgt_of.get(mate) if mate is not None else None
-                is_cycle = mate is not None and partner is not None and partner != raw_new
-                if raw_new == entries[i].name.basename:
-                    # 原名即目标：只有「另一项要改到这个原名」才算撞名；否则无需处理
-                    other = [j for j in group if j != i and tgt_of.get(j) == raw_new and tgt_of.get(j) != entries[j].name.basename]
-                    conflicts.append({"key": i, "target": None, "exists": bool(other), "cycle": False, "unchanged": not other})
+                if raw_basename(tgt_of[i]) == disk(i):
+                    # 目标 == 当前名：不动作（unchanged / 回退项）。
                     continue
-                # 占用者：同目录中「不改名」的另一项（其磁盘名仍保留 raw_new）
-                occupied = mate is not None and mate != i and new_of.get(mate) == raw_new and not is_cycle
-                conflicts.append({"key": i, "target": raw_new, "exists": occupied, "cycle": is_cycle, "cycleWith": mate if is_cycle else None})
-            flags = dict((c["key"], c) for c in conflicts)
-            for decision in ConflictPlanner().plan(conflicts):
+                stayers, _movers = _occupant_split(group, disk, new, i)
+                conflicts.append({"key": i, "target": tgt_of[i], "exists": bool(stayers),
+                                  "cycle": False, "discard": False})
+            closed = _propagate_blocked(group, disk, new, fb_of, conflicts)
+            for c in conflicts:
+                if c["key"] in closed:
+                    c["exists"] = True
+            for i in group:                       # 原名即目标 → unchanged / 回退项（不进 conflicts）
+                if tgt_of[i] is not None and raw_basename(tgt_of[i]) == disk(i):
+                    if fb_of[i] is not None:      # 回退项 = 不处理（目标即原名，无写盘动作）
+                        items[i] = {"category": CAT_FALLBACK, "code": fb_of[i],
+                                    "new_name": tgt_of[i], "target": tgt_of[i],
+                                    "process": False}
+                    else:
+                        items[i] = {"category": CAT_UNCHANGED, "target": tgt_of[i]}
+            for decision in ConflictPlanner(rename=True).plan(conflicts):
                 i = decision.key
                 if fb_of[i] is not None:
-                    items[i] = {"category": CAT_FALLBACK, "code": fb_of[i], "new_name": tgt_of[i], "process": True}
-                elif flags[i].get("unchanged"):
-                    items[i] = {"category": CAT_UNCHANGED}
-                elif decision.op == OP_SKIP_DUPLICATE:
-                    items[i] = {"category": CAT_SKIP, "code": E_DUPLICATE}
-                elif decision.op == OP_SKIP_CYCLE:
-                    items[i] = {"category": CAT_SKIP, "code": E_CYCLE, "detail": "与 %s 互为目标" % _hex(entries[decision.conflicts_with].raw) if decision.conflicts_with is not None else ""}
+                    # 目标 != 当前名却仍回退（如整条路径被判 DUAL）：名字原样保留 = 不处理
+                    items[i] = {"category": CAT_FALLBACK, "code": fb_of[i], "new_name": tgt_of[i],
+                                "target": tgt_of[i], "process": False}
                 elif decision.op == OP_SKIP_EXISTS:
-                    items[i] = {"category": CAT_SKIP, "code": E_EXISTS}
-                elif fb_of[i] is not None:
-                    items[i] = {"category": CAT_FALLBACK, "code": fb_of[i], "new_name": tgt_of[i], "process": True}
+                    # D-9 / D-11：阻碍者来自文件系统，无「同源撞名对象」，只展示目标字节
+                    items[i] = {"category": CAT_SKIP, "code": E_EXISTS, "target": tgt_of[i]}
                 else:
-                    items[i] = {"category": CAT_PROCESS, "new_name": tgt_of[i]}
+                    # 环只由执行层产出（Kahn 残余）；plan 侧的 O_WRITE 一律 process
+                    items[i] = {"category": CAT_PROCESS, "new_name": tgt_of[i], "target": tgt_of[i]}
         plan = _Plan()
         plan.items = items
         plan.meta["entries"] = entries
         bag = EventBag()
         for index, entry in enumerate(entries):
             item = items[index]
-            if item["category"] == CAT_PROCESS:
-                bag.add(Event(CAT_PROCESS, None, entry.name))
-            else:
-                bag.add(Event(item["category"], item.get("code"), entry.name, item.get("detail", ""), item.get("conflict_with")))
+            bag.add(Event(item["category"], item.get("code"), entry.name, item.get("detail", ""),
+                          target=_event_target(entry.raw, item.get("target"))))
         self.last_plan = plan
         return bag
-
-    # ---- 执行（改动树，v1.7.0 D-10~D-16）----
     def _ensure_tree(self, entries):
         """构建只收录「需要修改的条目及其承载祖先」的树；幂等，返回 processed 节点数。
 
         - processed=True ：该条目自身需要改名；
-        - processed=False：透传节点（无需处理 / 跳过 / 回退），自身不动，仅承载子项；
+        - processed=False：透传节点（无需处理 / 跳过 / 回退），自身不动，仅承载子项
+          （回退项照常写盘、但名字不转码，因此在树中同样是透传节点）；
         - 自身不动作且无 processed 后代的节点被剪除。
         """
         if self._tree is not None:
@@ -2491,6 +2712,27 @@ class RenameOp(Operation):
             out_bag.add(Event(CAT_FAIL, E_IO, node.name, _os_detail(exc)))
             return False
 
+    def _try_rename(self, node, parent_parts, out_bag, done, progress):
+        """改一个节点并推进进度：成功 / 失败都计一次尝试（v1.8.0 D-18）。返回是否成功。
+
+        失败不置 _stop / aborted（与 v1.7.0「失败继续」一致）；等待它的兄弟已在 visited 中
+        出队，其目标位仍被失败节点占着，会由 _rename_one 的 lstat 兜底再报一条 io-error。
+        """
+        ok = self._rename_one(node, parent_parts, out_bag)
+        if not ok:
+            self.failed_ids.add(id(node))
+        done[0] += 1
+        progress.update(done[0])
+        return ok
+
+    def _salvage(self, node, node_parts, out_bag, done, progress):
+        """环残余子树的「尽力修补」：先子树后自身（v1.8.0 D-15 防御分支）。"""
+        child_parts = node_parts + [node.orig_name]
+        for child in node.children:
+            self._salvage(child, child_parts, out_bag, done, progress)
+        if node.processed and not self._stop:
+            self._try_rename(node, node_parts, out_bag, done, progress)
+
     def execute(self, entries, events, progress):
         """v1.7.0：递归改动树——先处理整棵子树，再改本节点（「子全改完再改父」）。"""
         self._ensure_tree(entries)
@@ -2499,30 +2741,61 @@ class RenameOp(Operation):
         done = [0]
 
         def visit(node, parent_parts):
-            run_children(node, parent_parts + [node.orig_name])
+            run_children(node, parent_parts + [node.orig_name])   # 子树先于本节点（D-17 前提）
             if node.processed and not self._stop:
-                self._rename_one(node, parent_parts, out_bag)
-                done[0] += 1
-                progress.update(done[0])
+                self._try_rename(node, parent_parts, out_bag, done, progress)
 
         def run_children(parent, child_parts):
-            kids = parent.children
-            others = set(c.orig_name for c in kids if c.processed)
-            first, second = [], []
-            for c in kids:
-                if c.processed and c.new_name in others - {c.orig_name}:
-                    second.append(c)
-                else:
-                    first.append(c)
-            for c in first:
-                if self._stop:
-                    return
-                visit(c, child_parts)
-            for c in sorted(second, key=lambda n: n.orig_name, reverse=True):
-                if self._stop:
-                    return
-                visit(c, child_parts)
+            """Kahn 拓扑（v1.8.0 D-12）：队列含全部子节点（含透传），按 orig_name 升序出队。
 
+            依赖 = 「我的目标名 == 某个会改名的 processed 兄弟的当前名」（D-13：现算，不存字段）。
+            """
+            kids = parent.children                  # _prune_node 已按 orig_name 升序
+            n = len(kids)
+            by_orig = {}
+            for j, k in enumerate(kids):
+                if k.processed and k.new_name != k.orig_name:
+                    by_orig.setdefault(k.orig_name, []).append(j)
+            deps = {}
+            for j, k in enumerate(kids):
+                deps[j] = set(by_orig.get(k.new_name, ())) - {j} if k.processed else set()
+            visited = set()
+            while not self._stop:
+                ready = [j for j in range(n) if j not in visited and deps[j] <= visited]
+                if not ready:
+                    break
+                for j in ready:
+                    if self._stop:
+                        return
+                    visit(kids[j], child_parts)
+                    visited.add(j)
+            if self._stop:
+                return
+            left = [j for j in range(n) if j not in visited]
+            if left:
+                # v1.8.0 D-15 / D-16：Kahn 无解（ready 为空）即存在依赖环。环内成员用 DFS 三色找出并
+                # 逐条报告（cycle_members 只含本环成员）；仅被环卡住者标 blocked-by-cycle；
+                # 两类节点自身不动，其子树按原始路径顺序尽力修补（_salvage）；环不可达，属防御分支。
+                residual = set(j for j in left if kids[j].processed)
+                sub_deps = dict((j, deps[j] & residual) for j in residual)
+                ring_of = _find_cycles(sorted(residual), sub_deps)
+                for j in sorted(residual):
+                    node = kids[j]
+                    if not node.processed or self._stop:
+                        continue
+                    members = ring_of.get(j)
+                    if members:
+                        out_bag.add(Event(CAT_SKIP, E_CYCLE, node.name,
+                                          cycle_members=[kids[m].name for m in members]))
+                    else:
+                        out_bag.add(Event(CAT_SKIP, E_CYCLE, node.name, detail="blocked-by-cycle"))
+                    done[0] += 1
+                    progress.update(done[0])
+                    for child in node.children:
+                        self._salvage(child, child_parts + [node.orig_name], out_bag, done, progress)
+                return
+
+        self.failed_ids = set()
         try:
             run_children(self._tree, [])
         except KeyboardInterrupt:
@@ -2551,17 +2824,15 @@ class RenameOp(Operation):
                 "fallback": c[CAT_FALLBACK],
             },
             "renamed": [],
-            "unchanged": [e.to_json() for e in _event_list(outcome.events, outcome.exec_events, CAT_UNCHANGED)],
-            "skipped": [e.to_json() for e in _event_list(outcome.events, outcome.exec_events, CAT_SKIP)],
-            "fallback": [e.to_json() for e in _event_list(outcome.events, outcome.exec_events, CAT_FALLBACK)],
-            "failed": [e.to_json() for e in _event_list(outcome.events, outcome.exec_events, CAT_FAIL)],
+            "unchanged": _sorted_json(outcome, CAT_UNCHANGED),
+            "skipped": _sorted_json(outcome, CAT_SKIP),
+            "fallback": _sorted_json(outcome, CAT_FALLBACK),
+            "failed": _sorted_json(outcome, CAT_FAIL),
         }
 
 
 
 
-def _hex(raw):
-    return raw.hex()
 
 class PackOp(Operation):
     """打包：目标 = 新归档条目；动作 = 写 tar（决策 v1.4 4.3 / 4.9，行为不变）。"""
@@ -2746,6 +3017,7 @@ class InspectOp(Operation):
         self.source_kind = source_kind
         self.dist = dict((k, 0) for k in CLASS_ORDER)
         self.unsafe_items = []
+        self.issues = []            # v1.8.0 D-3：DUAL/UNKNOWN 事件，构造期即按 raw 排序
         self.commands = []
         self.notes = []
 
@@ -2787,6 +3059,8 @@ class InspectOp(Operation):
             if reason is not None:
                 self.unsafe_items.append((entry.name, reason))
                 bag.add(Event(CAT_FAIL, E_UNSAFE, entry.name, reason))
+        self.issues = sorted(events_of(bag, CAT_FALLBACK), key=lambda e: e.name.raw)   # D-3
+        self.unsafe_items = sorted(self.unsafe_items, key=lambda item: item[0].raw)
         verb = "rename" if self.source_kind == "directory" else "extract"
         self.commands, self.notes = suggest_commands(self.path, self.dist, verb)
         self.last_plan = _Plan()
@@ -2806,11 +3080,16 @@ class InspectOp(Operation):
             "specialFiles": summary.get("special", 0),
             "distributionUnit": "member",
             "distribution": self.dist,
-            "issues": [dict(e.to_json(), cls=_cls_of(e)) for e in events.of(CAT_FALLBACK)],
+            "issues": [dict(e.to_json(), cls=_cls_of(e)) for e in self.issues],
             "unsafe": [dict(name.to_json(), reason=reason) for name, reason in self.unsafe_items],
             "suggestedCommands": self.commands,
             "suggestNotes": self.notes,
         }
+
+
+def events_of(bag, category):
+    """按类别取事件（保序）。"""
+    return [e for e in bag.events if e.category == category]
 
 
 def _cls_of(event):
