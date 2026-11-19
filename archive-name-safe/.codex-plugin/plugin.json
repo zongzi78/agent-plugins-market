@@ -1,0 +1,24 @@
+{
+  "name": "archive-name-safe",
+  "version": "1.8.1",
+  "description": "归档文件名编码安全工具（arc）：在文件名字节编码不可判定、同一包内混合编码的归档上安全体检、按目标编码解压、打包与批量改名",
+  "author": {
+    "name": "zongzi78"
+  },
+  "license": "MIT",
+  "keywords": ["archive", "tar", "tgz", "filename", "encoding", "gbk", "utf-8", "convmv"],
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "Archive Name Safe",
+    "shortDescription": "归档文件名编码安全工具",
+    "longDescription": "tar 把文件名当原始字节存储，同一包内可能混有 UTF-8、GBK 与无法判定的字节。arc 在不解压的前提下先体检名字分布，再按指定目标编码解压 / 打包 / 改名；默认 dry-run，所有有歧义的名字一律原样落盘、绝不猜测。extract 输出双视图明细、回退项与跳过项计数与 --json 清单。写盘类子命令需要 POSIX 字节路径（Linux / macOS / WSL）；Windows 原生环境仅支持 inspect。",
+    "developerName": "zongzi78",
+    "category": "Development",
+    "capabilities": ["Read", "Write"],
+    "defaultPrompt": [
+      "解压这个 tgz 到 GBK 文件名",
+      "检查这个归档的文件名编码分布",
+      "把目录下的乱码文件名批量转成 UTF-8"
+    ]
+  }
+}

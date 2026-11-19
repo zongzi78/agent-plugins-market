@@ -1,0 +1,10 @@
+{
+  "name": "archive-name-safe",
+  "description": "Archive filename encoding safety tool (arc). Inspects, extracts, packs and renames tar archives whose member-name bytes mix UTF-8, GBK and undecodable bytes -- without ever guessing. Dry-run by default; POSIX bytes paths required for writing subcommands.",
+  "version": "1.8.1",
+  "author": {
+    "name": "zongzi78"
+  },
+  "license": "MIT",
+  "keywords": ["archive", "tar", "tgz", "filename", "encoding", "gbk", "utf-8", "convmv"]
+}

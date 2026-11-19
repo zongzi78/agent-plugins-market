@@ -51,6 +51,18 @@
       "license": "MIT",
       "category": "development",
       "keywords": ["flag-wait", "sentinel", "cross-session", "coordination"]
+    },
+    {
+      "name": "archive-name-safe",
+      "source": "./archive-name-safe",
+      "description": "归档文件名编码安全工具（arc）-- 体检 / 按目标编码解压 / 打包 / 批量改名，默认 dry-run、有歧义的名字绝不猜测",
+      "version": "1.8.1",
+      "author": {
+        "name": "zongzi78"
+      },
+      "license": "MIT",
+      "category": "development",
+      "keywords": ["archive", "tar", "tgz", "filename", "encoding", "gbk", "utf-8", "convmv"]
     }
   ]
 }

@@ -10,6 +10,7 @@
 | [window-screenshot](./window-screenshot/) | Windows 窗口截图工具 | Productivity |
 | [encoding-safe-edit](./encoding-safe-edit/) | 文本编码安全编辑（GBK/GB18030/UTF-8/UTF-16） | Development |
 | [flag-wait](./flag-wait/) | 跨会话哨兵协调（等待标志/哨兵后接续） | Development |
+| [archive-name-safe](./archive-name-safe/) | 归档文件名编码安全（体检/按目标编码解压/打包/批量改名） | Development |
 
 ## 安装
 
@@ -21,6 +22,7 @@
 /plugin install window-screenshot@selfskill-plugins
 /plugin install encoding-safe-edit@selfskill-plugins
 /plugin install flag-wait@selfskill-plugins
+/plugin install archive-name-safe@selfskill-plugins
 ```
 
 ### OpenAI Codex
