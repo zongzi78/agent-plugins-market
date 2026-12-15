@@ -156,6 +156,8 @@ $ENC read src/config.py --from-line 10 --to-line 20 --out /tmp/range.txt
 
 要点：`find` 与 `read 行范围` 都是**只读**，不生成 `.orig`；定位后如需上下文用 `read --from-line/--to-line`，无需退回原生 `grep`/`Select-String`（它们会绕过 enc 的编码安全机制）。
 
+要点：`find` 默认**字面**匹配，不要写 grep 风格转义（`find f '12\.0'` 会按字面搜 `12\.0`，必然 0 命中）；要正则请加 `--regex`。0 命中时 JSON 的 `hint` 会说明这一点。
+
 ## 10. 场景 J：在某行前/后插入一整行（`enc insert`）
 
 ```bash

@@ -14,7 +14,7 @@ description: 文本文件安全读写（encoding-safe-edit）：按文件原始�
 | 场景 | 命令 |
 |---|---|
 | 一般文件 / 要看全文 | `enc read <file>` |
-| 大文件、位置未知 | `enc find <file> <pattern>` 取行号 → `enc read <file> --from-line N --to-line M`（同一条链路） |
+| 大文件、位置未知 | `enc find <file> <pattern>`（默认字面匹配；正则加 `--regex`） 取行号 → `enc read <file> --from-line N --to-line M`（同一条链路） |
 
 改内容（既有文件）：
 
@@ -84,6 +84,7 @@ ENC="<SKILL_DIR>/scripts/enc"                      # Git Bash / Linux / macOS
 - NUL-heavy 可能是无 BOM 的 UTF-16/UTF-32：detect 报 ascii/medium，写路径必须显式 `--encoding utf-16-le/be`。
 - Big5 / Shift_JIS 等不在自动判定集：须 `--encoding big5` / `--from big5` 显式指定。
 - `replace` 是字面匹配、不自动补换行：插入整行优先用 `insert`；改用 `replace` 时 replace 串须自带 `\n`。
+- `find` / `replace` 的 search / `insert` 的 anchor 都是字面匹配，不解析 `\.`、`\d` 等转义；要正则用 `find --regex`。照搬 grep / ripgrep 习惯写转义串会 0 命中。
 - 英文错误 = 启动期问题：`enc.ps1` / `enc` 是纯 ASCII 英文选择器，只在启动阶段（解释器不可用等）报错；工具业务错误一律由 `enc.py` 输出中文。
 
 ## 反模式（不要做）

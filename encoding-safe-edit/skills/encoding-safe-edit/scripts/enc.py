@@ -46,6 +46,10 @@ HINT_DUAL = "utf-8/gbk 双合法（写回须显式指定编码）"
 HINT_NUL = "包含大量 NUL 字节；可能是无 BOM 的 UTF-16/UTF-32"
 HINT_BOM_CORRUPT = "带 BOM 但正文无法严格解码，可能已损坏"
 HINT_UTF32 = "检测到 UTF-32 BOM，但不受支持；请先用外部工具转码"
+FIND_LITERAL_HINT = "默认为字面匹配（不解析反斜杠转义）；如本意是正则，请加 --regex"
+HINT_FORCE = "如需应用已命中项，可使用 --force"
+HINT_REPLACE_UNMATCHED = HINT_FORCE + "；search 按字面匹配，不解析反斜杠转义"
+HINT_INSERT_UNMATCHED = HINT_FORCE + "；anchor 须与整行一致（可用 trim），不解析反斜杠转义"
 
 
 # ---------------------------------------------------------------- 基础工具
@@ -611,6 +615,23 @@ def _locate(off, starts, rows):
     return i + 1, off - starts[i] + 1, content
 
 
+def _regex_probe_count(text, pattern, ignore_case):
+    try:
+        rx = re.compile(normalize_lf(pattern), re.MULTILINE | (re.IGNORECASE if ignore_case else 0))
+    except re.error:
+        return 0
+    n = 0
+    for m in rx.finditer(text):
+        if m.end() > m.start():
+            n += 1
+    return n
+
+
+def find_zero_match_hint(text, pattern, ignore_case):
+    n = _regex_probe_count(text, pattern, ignore_case)
+    return FIND_LITERAL_HINT + ("；按正则解释可命中 %d 处" % n if n else "")
+
+
 def cmd_find(path, pattern, pattern_file, explicit, ignore_case, max_count, verbose=False, regex=False):
     if pattern is None:
         if pattern_file is None:
@@ -693,8 +714,11 @@ def cmd_find(path, pattern, pattern_file, explicit, ignore_case, max_count, verb
                 break
     if verbose:
         log("[verbose] find pattern=%s matchCount=%d" % (redact(pattern), total))
-    return emit({"ok": True, "file": os.path.abspath(path), "encoding": enc, "bom": bom_kind,
-                 "lineEnding": line_end, "matchCount": total, "matches": matches}, EXIT_OK)
+    out = {"ok": True, "file": os.path.abspath(path), "encoding": enc, "bom": bom_kind,
+           "lineEnding": line_end, "matchCount": total, "matches": matches}
+    if total == 0 and not regex:
+        out["hint"] = find_zero_match_hint(work, pattern, ignore_case)
+    return emit(out, EXIT_OK)
 
 
 def cmd_detect(path):
@@ -793,7 +817,7 @@ def cmd_replace(path, ops_arg, from_file, explicit, dry_run, keep_backup, verbos
     unmatched = [ops[i]["label"] for i in range(len(ops)) if counts[i] == 0]
     if unmatched and not force:
         return emit(err_json("%d 条 op 未命中；未写盘（fail-closed）" % len(unmatched), EXIT_UNMATCHED,
-                             "如需应用已命中项，可使用 --force"), EXIT_UNMATCHED)
+                             HINT_REPLACE_UNMATCHED), EXIT_UNMATCHED)
     if dry_run:
         preview = [{"label": ops[i]["label"], "count": counts[i]} for i in range(len(ops))]
         return emit({"ok": True, "dryRun": True, "applied": sum(1 for c in counts if c > 0),
@@ -857,7 +881,7 @@ def cmd_insert(path, ops_arg, from_file, explicit, dry_run, keep_backup, verbose
         unmatched = [o["label"] for o in ops]
         if not force:
             return emit(err_json("%d 条 op 未命中；未写盘（fail-closed）" % len(unmatched), EXIT_UNMATCHED,
-                                 "如需应用已命中项，可使用 --force"), EXIT_UNMATCHED)
+                                 HINT_INSERT_UNMATCHED), EXIT_UNMATCHED)
         return emit({"ok": True, "applied": 0, "matches": [], "backup": None, "cleanup": None,
                      "dryRun": False, "warnings": [{"label": l} for l in unmatched]}, EXIT_UNMATCHED)
     applied = []
@@ -885,7 +909,7 @@ def cmd_insert(path, ops_arg, from_file, explicit, dry_run, keep_backup, verbose
         return emit(err_json("锚点不唯一（多处命中且未指定 occurrence）：%s（fail-closed；未写盘）" % ambiguous, EXIT_ERROR), EXIT_ERROR)
     if unmatched and not force:
         return emit(err_json("%d 条 op 未命中；未写盘（fail-closed）" % len(unmatched), EXIT_UNMATCHED,
-                             "如需应用已命中项，可使用 --force"), EXIT_UNMATCHED)
+                             HINT_INSERT_UNMATCHED), EXIT_UNMATCHED)
     seen = {}
     for idx, where, parts, label in applied:
         if idx in seen:
@@ -1162,7 +1186,7 @@ def _build_parser():
         description="encoding-safe-edit：文本文件编码安全的读 / 写 / 改（fail-closed、写前备份、写后验证）。",
         epilog="退出码：0 成功；1 错误（参数错误 / IO / fail-closed）；2 业务性预期分支（未命中）。",
     )
-    p.add_argument("--version", action="version", version="enc 1.1.0 (encoding-safe-edit)")
+    p.add_argument("--version", action="version", version="enc 1.1.1 (encoding-safe-edit)")
     sub = p.add_subparsers(dest="cmd", metavar="<subcommand>")
 
     s = sub.add_parser("detect", help="检测文件编码 / 置信度 / BOM / 行尾")
@@ -1170,7 +1194,7 @@ def _build_parser():
 
     s = sub.add_parser("find", help="定位（默认字面匹配；--regex 启用正则）")
     s.add_argument("file", metavar="<file>", help="目标文件路径")
-    s.add_argument("pattern", nargs="?", metavar="<pattern>", help="搜索串（中文 / 特殊字符请用 --pattern-file）")
+    s.add_argument("pattern", nargs="?", metavar="<pattern>", help="字面搜索串（不解析转义；正则请加 --regex）；中文 / 特殊字符请用 --pattern-file")
     s.add_argument("--pattern-file", dest="pattern_file", metavar="<utf8-file>", help="从 UTF-8 文件读取模式（与 <pattern> 二选一）")
     s.add_argument("--encoding", metavar="<enc>", help="显式指定源文件编码")
     s.add_argument("--ignore-case", dest="ignore_case", action="store_true", help="忽略大小写")
